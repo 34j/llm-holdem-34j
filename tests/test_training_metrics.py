@@ -49,7 +49,8 @@ def test_grpo_verifiable_reward() -> None:
     r_illegal = score_poker_completion("x", evs, legal, 2.0, 25.0, 1.5, "r2")
     r_unparse = score_poker_completion("hello", evs, legal, 2.0, 25.0, 1.5, "r2")
 
-    assert r_opt > r_sub > r_bad_size > r_illegal > r_unparse
+    assert r_opt > r_sub > r_bad_size > r_illegal
+    assert r_illegal == r_unparse
 
 
 def test_evaluate_match_runs_cleanly() -> None:

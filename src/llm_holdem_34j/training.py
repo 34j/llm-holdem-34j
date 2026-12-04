@@ -1,9 +1,8 @@
-"""Two-stage SpinGPT-inspired training: LoRA SFT + verifiable-reward GRPO via TRL & Liger-Kernel."""
+"""Two-stage SpinGPT-inspired training: LoRA SFT + verifiable-reward GRPO via TRL (Qwen3.5)."""
 
 from __future__ import annotations
 
 import json
-import math
 import operator
 import os
 import shutil
@@ -14,12 +13,12 @@ from typing import Any
 from llm_holdem_34j.dataset import DecisionRecord, load_jsonl
 from llm_holdem_34j.engine import Action, parse_action
 
-DEFAULT_MODEL_ID: str = "Qwen/Qwen3-0.6B"
+DEFAULT_MODEL_ID: str = "Qwen/Qwen3.5-0.8B"
 
 
 @dataclass(slots=True)
 class SFTTrainConfig:
-    """Configuration for Stage 1 Supervised Fine-Tuning (LoRA + Liger-Kernel)."""
+    """Configuration for Stage 1 Supervised Fine-Tuning (LoRA)."""
 
     model_id: str = DEFAULT_MODEL_ID
     output_dir: str = "runs/sft"
@@ -50,8 +49,8 @@ class GRPOTrainConfig:
     batch_size: int = 8
     grad_accum: int = 2
     num_generations: int = 8
-    learning_rate: float = 2e-5
-    beta: float = 0.04
+    learning_rate: float = 1e-5
+    beta: float = 0.10
     max_completion_length: int = 8
     lora_r: int = 16
     lora_alpha: int = 32
@@ -74,35 +73,28 @@ def score_poker_completion(
 ) -> float:
     """Score a poker action completion for GRPO verifiable reward.
 
-    Combines:
-    1. Syntax & legality reward: invalid/illegal moves receive a strong penalty (-1.5).
-    2. EV-regret reward: compares the predicted action's EV against the optimal EV
-       normalized by pot size, yielding up to +1.0 for optimal EV.
-    3. Exact/sizing calibration bonus: +0.25 for matching the optimal action within ±0.5 BB.
+    Returns a monotonic score in [-1.0, 1.0]:
+    - Unparsable or illegal action kind: -1.0
+    - Legal kind but out-of-range bet/raise sizing: -0.5
+    - Legal action: 0.2 + 0.8 * normalized EV advantage in [0, 1], with a small
+      penalty (-0.15) if extra trailing tokens are emitted.
     """
+    _ = (pot_bb, gold_action)
     raw = completion.strip().splitlines()[0].strip() if completion.strip() else ""
     parsed: Action | None = parse_action(raw)
-    if parsed is None:
-        return -1.5
+    if parsed is None or parsed.kind not in legal_kinds:
+        return -1.0
 
-    # Penalize trailing garbage beyond the single action token
-    concise_bonus = 0.1 if raw.lower() == parsed.to_str().lower() else -0.2
-
-    # Check strict legality
-    if parsed.kind not in legal_kinds:
-        return -1.2
     if parsed.kind in {"b", "r"}:
         if parsed.amount_bb is None or min_bet_bb is None or max_bet_bb is None:
-            return -1.2
+            return -1.0
         if not (min_bet_bb - 1e-6 <= parsed.amount_bb <= max_bet_bb + 1e-6):
-            return -0.8
+            return -0.5
 
-    # Legal move baseline
-    reward = 0.3 + concise_bonus
-
-    # Continuous EV-regret reward
+    ev_adv = 1.0
     if action_evs:
         best_ev = max(action_evs.values())
+        worst_ev = min(action_evs.values())
         key = parsed.to_str()
         if key in action_evs:
             pred_ev = action_evs[key]
@@ -114,29 +106,15 @@ def score_poker_completion(
                 and p.kind == parsed.kind
                 and p.amount_bb is not None
             ]
-            if same_kind:
-                same_kind.sort(key=operator.itemgetter(0))
-                pred_ev = same_kind[0][1]
-            else:
-                pred_ev = min(action_evs.values())
+            pred_ev = min(same_kind, key=operator.itemgetter(0))[1] if same_kind else worst_ev
         else:
-            pred_ev = min(action_evs.values())
+            pred_ev = worst_ev
 
-        regret = max(0.0, best_ev - pred_ev)
-        norm_pot = max(1.0, pot_bb)
-        ev_score = math.exp(-regret / (0.35 * norm_pot))  # in (0, 1]
-        reward += 0.9 * ev_score
+        spread = best_ev - worst_ev
+        ev_adv = 1.0 if spread <= 1e-6 else max(0.0, min(1.0, (pred_ev - worst_ev) / spread))
 
-    # Tolerant sizing bonus against expert action
-    gold = parse_action(gold_action)
-    if gold is not None and parsed.kind == gold.kind:
-        if gold.kind in {"b", "r"} and gold.amount_bb is not None and parsed.amount_bb is not None:
-            if abs(parsed.amount_bb - gold.amount_bb) <= 0.5 + 1e-6:
-                reward += 0.25
-        else:
-            reward += 0.25
-
-    return round(reward, 4)
+    trailing_penalty = 0.0 if raw.lower() == parsed.to_str().lower() else 0.15
+    return round(0.2 + 0.8 * ev_adv - trailing_penalty, 4)
 
 
 def _require_train_deps() -> tuple[Any, ...]:
@@ -162,20 +140,15 @@ def _default_lora_config(peft_mod: Any, r: int, alpha: int, dropout: float = 0.0
         lora_dropout=dropout,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
+        target_modules="all-linear",
     )
 
 
-def _can_use_liger(*, requested: bool, torch_mod: Any) -> bool:
+def _can_use_liger(*, requested: bool, torch_mod: Any, model: Any) -> bool:
     if not requested or not torch_mod.cuda.is_available():
+        return False
+    model_type = getattr(getattr(model, "config", None), "model_type", "")
+    if "qwen3_5" in str(model_type):
         return False
     cc = os.environ.get("CC")
     if cc and Path(cc).exists():
@@ -184,14 +157,12 @@ def _can_use_liger(*, requested: bool, torch_mod: Any) -> bool:
 
 
 def _records_to_sft_dataset(
-    datasets_mod: Any, records: list[DecisionRecord], eos_token: str
+    datasets_mod: Any,
+    records: list[DecisionRecord],
+    eos_token: str,
 ) -> Any:
     rows = [
-        {
-            "prompt": rec.prompt,
-            "completion": f" {rec.completion}{eos_token}",
-        }
-        for rec in records
+        {"prompt": rec.prompt, "completion": f" {rec.completion}{eos_token}"} for rec in records
     ]
     return datasets_mod.Dataset.from_list(rows)
 
@@ -201,7 +172,7 @@ def train_sft(
     eval_path: str | Path | None = None,
     config: SFTTrainConfig | None = None,
 ) -> Path:
-    """Run Stage 1 LoRA Supervised Fine-Tuning with TRL SFTTrainer & Liger-Kernel."""
+    """Run Stage 1 LoRA Supervised Fine-Tuning with TRL SFTTrainer."""
     cfg = config or SFTTrainConfig()
     datasets_mod, peft_mod, torch_mod, transformers_mod, trl_mod = _require_train_deps()
 
@@ -238,7 +209,11 @@ def train_sft(
         max_length=cfg.max_length,
         completion_only_loss=True,
         bf16=use_bf16,
-        use_liger_kernel=_can_use_liger(requested=cfg.use_liger_kernel, torch_mod=torch_mod),
+        use_liger_kernel=_can_use_liger(
+            requested=cfg.use_liger_kernel,
+            torch_mod=torch_mod,
+            model=model,
+        ),
         logging_steps=cfg.logging_steps,
         save_strategy="steps",
         save_steps=cfg.save_steps,
@@ -296,7 +271,6 @@ def train_grpo(
     base_model = transformers_mod.AutoModelForCausalLM.from_pretrained(cfg.model_id, dtype=dtype)
 
     if cfg.sft_adapter_dir is not None and Path(cfg.sft_adapter_dir).exists():
-        # Merge SFT LoRA into base weights so GRPO starts from the SFT policy with a clean LoRA
         sft_model = peft_mod.PeftModel.from_pretrained(base_model, cfg.sft_adapter_dir)
         model = sft_model.merge_and_unload()
     else:
@@ -323,11 +297,10 @@ def train_grpo(
             gold_action,
             strict=True,
         ):
-            evs = json.loads(evs_s)
             scores.append(
                 score_poker_completion(
                     completion=comp,
-                    action_evs=evs,
+                    action_evs=json.loads(evs_s),
                     legal_kinds=lk,
                     min_bet_bb=None if lo < 0 else float(lo),
                     max_bet_bb=None if hi < 0 else float(hi),
@@ -353,7 +326,11 @@ def train_grpo(
         warmup_steps=10,
         beta=cfg.beta,
         bf16=use_bf16,
-        use_liger_kernel=_can_use_liger(requested=cfg.use_liger_kernel, torch_mod=torch_mod),
+        use_liger_kernel=_can_use_liger(
+            requested=cfg.use_liger_kernel,
+            torch_mod=torch_mod,
+            model=model,
+        ),
         logging_steps=cfg.logging_steps,
         save_strategy="steps",
         save_steps=cfg.save_steps,
@@ -372,8 +349,6 @@ def train_grpo(
     )
     trainer.train()
 
-    # If we merged an SFT adapter before GRPO, merge GRPO adapter back or save full merged PEFT
-    # Saving the merged model + adapter or saving adapter cleanly:
     if cfg.sft_adapter_dir is not None and Path(cfg.sft_adapter_dir).exists():
         merged = trainer.model.merge_and_unload()  # type: ignore[union-attr]
         merged.save_pretrained(str(out_dir))

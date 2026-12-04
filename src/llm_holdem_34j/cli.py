@@ -63,8 +63,10 @@ def generate(
     output: Path = Path("data/train.jsonl"),
     num_decisions: int = 10_000,
     seed: int = 42,
-    mc_samples: int = 32,
+    mc_samples: int = 64,
     three_handed_ratio: float = 0.65,
+    min_ev_spread: float = 0.0,
+    workers: int = 1,
 ) -> None:
     """Generate a SpinGPT-formatted Texas Hold'em dataset with EV annotations."""
     records = generate_dataset(
@@ -72,6 +74,8 @@ def generate(
         seed=seed,
         mc_samples=mc_samples,
         three_handed_ratio=three_handed_ratio,
+        min_ev_spread=min_ev_spread,
+        workers=workers,
     )
     saved = save_jsonl(records, output)
     _echo(f"Saved {len(records)} decisions to {saved}")
@@ -123,8 +127,8 @@ def train_grpo_cmd(
     batch_size: int = 8,
     grad_accum: int = 2,
     num_generations: int = 8,
-    learning_rate: float = 2e-5,
-    beta: float = 0.04,
+    learning_rate: float = 1e-5,
+    beta: float = 0.10,
     use_liger_kernel: bool = True,
     max_steps: int = -1,
     seed: int = 42,
