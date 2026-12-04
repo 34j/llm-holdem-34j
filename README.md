@@ -38,7 +38,7 @@
 
 ---
 
-Let LLMs play Texas hold 'em — a lightweight, SpinGPT-inspired toolkit for training small open-weight LLMs (e.g., `Qwen/Qwen3-0.6B`) on 2-player Heads-Up and 3-player Spin & Go No-Limit Texas Hold'em on a single consumer GPU (12 GB VRAM).
+Let LLMs play Texas hold 'em — a lightweight, SpinGPT-inspired toolkit for training small open-weight LLMs (default: `Qwen/Qwen3.5-0.8B`) on 2-player Heads-Up and 3-player Spin & Go No-Limit Texas Hold'em on a single consumer or Colab GPU.
 
 ## Highlights
 
@@ -66,14 +66,14 @@ pip install "llm-holdem-34j[train]"
 
 ```shell
 # 1. Generate SpinGPT-formatted datasets with per-action EV annotations
-llm-holdem-34j generate --output data/train_sft.jsonl --num-decisions 10000 --seed 42
-llm-holdem-34j generate --output data/train_grpo.jsonl --num-decisions 1500 --seed 100
-llm-holdem-34j generate --output data/test.jsonl --num-decisions 500 --seed 999
+llm-holdem-34j generate --output data/train_sft.jsonl --num-decisions 10000 --seed 42 --mc-samples 64 --workers 4
+llm-holdem-34j generate --output data/train_grpo.jsonl --num-decisions 1500 --seed 100 --mc-samples 64 --min-ev-spread 0.5 --workers 4
+llm-holdem-34j generate --output data/test.jsonl --num-decisions 500 --seed 999 --mc-samples 64 --workers 4
 
-# 2. Stage 1: LoRA SFT (~7 min on RTX 4070 SUPER with Qwen/Qwen3-0.6B + Liger-Kernel)
+# 2. Stage 1: LoRA SFT (default: Qwen/Qwen3.5-0.8B, all-linear LoRA)
 llm-holdem-34j train-sft --train-path data/train_sft.jsonl --eval-path data/test.jsonl --output-dir runs/sft
 
-# 3. Stage 2: Online GRPO with verifiable poker rewards (~1.5 min for 80 steps)
+# 3. Stage 2: Online GRPO with verifiable monotonic EV-advantage poker rewards
 llm-holdem-34j train-grpo --train-path data/train_grpo.jsonl --sft-adapter-dir runs/sft --output-dir runs/grpo --max-steps 80
 
 # 4. Evaluate offline metrics and live PokerKit gameplay
@@ -104,3 +104,13 @@ Trained `Qwen/Qwen3-0.6B` (BF16, LoRA `r=16, alpha=32`, Liger-Kernel) on 10k SFT
 | vs `calling_station` | 2p HU | **+125.2 ± 97.4** | **+82.2 ± 76.6** |
 | vs `lag` | 2p HU | +56.6 ± 159.7 | -37.2 ± 177.5 |
 | vs `random + lag` | 3p Spin & Go | +176.5 ± 239.3 | +168.8 ± 233.2 |
+
+## Benchmark Results (Google Colab Tesla T4 15 GB, `Qwen/Qwen3.5-0.8B`)
+
+Trained `Qwen/Qwen3.5-0.8B` (FP16, `all-linear` LoRA `r=16, alpha=32`) on 4k high-precision (`mc_samples=64`) SFT decisions (120 steps, 6m 21s) + 40 GRPO steps on high-EV-spread (`min_ev_spread=0.5`) spots (1m 21s):
+
+| Model | Exact Acc | Illegal Rate | EV Regret (BB) | Live vs `calling_station` (100 hands, seed 7) |
+| --- | ---: | ---: | ---: | ---: |
+| Zero-shot `Qwen/Qwen3.5-0.8B` | 0.0% | 100.0% | 11.449 | — |
+| Stage 1 SFT (`runs/sft`) | **74.3%** | **0.0%** | 0.614 | -18.0 ± 32.9 BB/100 (0.00% illegal) |
+| Stage 2 GRPO (`runs/grpo`) | 73.7% | **0.0%** | **0.601** | **+27.0 ± 31.7 BB/100** (0.00% illegal) |
