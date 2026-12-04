@@ -30,6 +30,7 @@ from llm_holdem_34j.training import (
     train_grpo,
     train_sft,
 )
+from llm_holdem_34j.web import serve_app
 
 app = App(name="llm-holdem-34j", help="Let LLMs play Texas hold 'em (SpinGPT-inspired).")
 
@@ -256,3 +257,23 @@ def play(
         payoff = hand.payoffs_bb()[hero_seat]
         total_bb += payoff
         _echo(f"Hand result: {payoff:+.1f} BB (session total: {total_bb:+.1f} BB)")
+
+
+@app.command
+def serve(
+    opponent: str = "equity_gto",
+    host: str = "0.0.0.0",  # noqa: S104
+    port: int = 8765,
+    players: int = 2,
+    starting_stack_bb: float = 25.0,
+    seed: int = 42,
+) -> None:
+    """Launch the cross-platform (Android + Linux) PWA web frontend."""
+    serve_app(
+        host=host,
+        port=port,
+        opponent=opponent,
+        player_count=players,
+        starting_stack_bb=starting_stack_bb,
+        seed=seed,
+    )

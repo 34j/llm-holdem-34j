@@ -35,6 +35,7 @@ from llm_holdem_34j.training import (
     train_grpo,
     train_sft,
 )
+from llm_holdem_34j.web import GameSession, OpenAICompatBot, serve_app
 
 __version__ = "0.0.0"
 
@@ -46,11 +47,13 @@ __all__ = [
     "DecisionRecord",
     "EquityGTOBot",
     "GRPOTrainConfig",
+    "GameSession",
     "HoldemHand",
     "LegalActionInfo",
     "LooseAggressiveBot",
     "MatchResult",
     "OfflineMetrics",
+    "OpenAICompatBot",
     "RandomBot",
     "SFTTrainConfig",
     "__version__",
@@ -63,6 +66,7 @@ __all__ = [
     "sanitize_action",
     "save_jsonl",
     "score_poker_completion",
+    "serve_app",
     "train_grpo",
     "train_sft",
 ]
