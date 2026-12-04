@@ -1,0 +1,54 @@
+[build-system]
+build-backend = "setuptools.build_meta"
+requires = [ "setuptools>=77.0.3" ]
+
+[project]
+name = "llm-holdem-34j"
+version = "0.0.0"
+description = "Let LLMs play Texas hold 'em"
+readme = "README.md"
+license = "MIT"
+authors = [
+  { name = "34j" },
+]
+requires-python = ">=3.12"
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Developers",
+  "Natural Language :: English",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+  "cyclopts",
+]
+urls."Bug Tracker" = "https://github.com/34j/llm-holdem-34j/issues"
+urls.Changelog = "https://github.com/34j/llm-holdem-34j/blob/main/CHANGELOG.md"
+urls.documentation = "https://llm-holdem-34j.readthedocs.io"
+urls.repository = "https://github.com/34j/llm-holdem-34j"
+scripts.llm-holdem-34j = "llm_holdem_34j.cli:app"
+
+[dependency-groups]
+dev = [
+  "coverage",
+  "packaging-34j[test]",
+  "pytest",
+  "pytest-cov",
+  "ty",
+]
+docs = [
+  "packaging-34j[docs]",
+]
+
+[tool.ruff]
+extend = ".venv/ruff.toml"
+
+[tool.pyproject-fmt]
+max_supported_python = "3.14"
+
+[tool.ty]
+terminal.error-on-warning = true
