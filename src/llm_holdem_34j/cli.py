@@ -1,11 +1,227 @@
+"""Command-line interface for LLM Hold 'em 34j."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Literal
+
 from cyclopts import App
 
-from ._main import add
+from llm_holdem_34j.bots import (
+    Bot,
+    CallingStationBot,
+    EquityGTOBot,
+    LooseAggressiveBot,
+    RandomBot,
+)
+from llm_holdem_34j.dataset import generate_dataset, load_jsonl, save_jsonl
+from llm_holdem_34j.engine import Action, HoldemHand, parse_action
+from llm_holdem_34j.metrics import compute_offline_metrics, evaluate_match
+from llm_holdem_34j.training import (
+    DEFAULT_MODEL_ID,
+    GRPOTrainConfig,
+    SFTTrainConfig,
+    train_grpo,
+    train_sft,
+)
 
-app = App()
+app = App(name="llm-holdem-34j", help="Let LLMs play Texas hold 'em (SpinGPT-inspired).")
+
+BotName = Literal["random", "calling_station", "lag", "equity_gto"]
 
 
-@app.default
-def main(n1: int, n2: int) -> None:
-    """Add the arguments and print the result."""
-    print(add(n1, n2))
+def _echo(msg: str) -> None:
+    sys.stdout.write(f"{msg}\n")
+    sys.stdout.flush()
+
+
+def _make_bot(spec: str, seed: int = 42, temperature: float = 0.0) -> Bot:
+    """Create a built-in bot by name or load an LLMBot from a model/checkpoint path.
+
+    Returns
+    -------
+    Bot
+        Instantiated poker agent.
+
+    """
+    if spec == "random":
+        return RandomBot(seed=seed)
+    if spec == "calling_station":
+        return CallingStationBot(seed=seed)
+    if spec == "lag":
+        return LooseAggressiveBot(seed=seed)
+    if spec == "equity_gto":
+        return EquityGTOBot(seed=seed, temperature=temperature)
+    from llm_holdem_34j.llm_bot import LLMBot
+
+    return LLMBot(model_id_or_path=spec, temperature=temperature)
+
+
+@app.command
+def generate(
+    output: Path = Path("data/train.jsonl"),
+    num_decisions: int = 10_000,
+    seed: int = 42,
+    mc_samples: int = 32,
+    three_handed_ratio: float = 0.65,
+) -> None:
+    """Generate a SpinGPT-formatted Texas Hold'em dataset with EV annotations."""
+    records = generate_dataset(
+        num_decisions=num_decisions,
+        seed=seed,
+        mc_samples=mc_samples,
+        three_handed_ratio=three_handed_ratio,
+    )
+    saved = save_jsonl(records, output)
+    _echo(f"Saved {len(records)} decisions to {saved}")
+
+
+@app.command(name="train-sft")
+def train_sft_cmd(
+    *,
+    train_path: Path = Path("data/train.jsonl"),
+    eval_path: Path | None = None,
+    model_id: str = DEFAULT_MODEL_ID,
+    output_dir: str = "runs/sft",
+    epochs: float = 2.0,
+    batch_size: int = 16,
+    grad_accum: int = 2,
+    learning_rate: float = 2e-4,
+    lora_r: int = 16,
+    lora_alpha: int = 32,
+    use_liger_kernel: bool = True,
+    max_steps: int = -1,
+    seed: int = 42,
+) -> None:
+    """Run Stage 1 LoRA Supervised Fine-Tuning (TRL SFTTrainer + Liger-Kernel)."""
+    cfg = SFTTrainConfig(
+        model_id=model_id,
+        output_dir=output_dir,
+        epochs=epochs,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        learning_rate=learning_rate,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        use_liger_kernel=use_liger_kernel,
+        max_steps=max_steps,
+        seed=seed,
+    )
+    out = train_sft(train_path=train_path, eval_path=eval_path, config=cfg)
+    _echo(f"Saved SFT checkpoint to {out}")
+
+
+@app.command(name="train-grpo")
+def train_grpo_cmd(
+    *,
+    train_path: Path = Path("data/grpo.jsonl"),
+    model_id: str = DEFAULT_MODEL_ID,
+    sft_adapter_dir: str | None = "runs/sft",
+    output_dir: str = "runs/grpo",
+    epochs: float = 1.0,
+    batch_size: int = 8,
+    grad_accum: int = 2,
+    num_generations: int = 8,
+    learning_rate: float = 2e-5,
+    beta: float = 0.04,
+    use_liger_kernel: bool = True,
+    max_steps: int = -1,
+    seed: int = 42,
+) -> None:
+    """Run Stage 2 online RL with TRL GRPOTrainer and verifiable poker rewards."""
+    cfg = GRPOTrainConfig(
+        model_id=model_id,
+        sft_adapter_dir=sft_adapter_dir,
+        output_dir=output_dir,
+        epochs=epochs,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        num_generations=num_generations,
+        learning_rate=learning_rate,
+        beta=beta,
+        use_liger_kernel=use_liger_kernel,
+        max_steps=max_steps,
+        seed=seed,
+    )
+    out = train_grpo(train_path=train_path, config=cfg)
+    _echo(f"Saved GRPO checkpoint to {out}")
+
+
+@app.command(name="eval-offline")
+def eval_offline_cmd(
+    model_path: str,
+    test_path: Path = Path("data/test.jsonl"),
+    adapter_path: str | None = None,
+    batch_size: int = 32,
+) -> None:
+    """Evaluate a model checkpoint on SpinGPT offline metrics."""
+    from llm_holdem_34j.llm_bot import LLMBot
+
+    records = load_jsonl(test_path)
+    bot = LLMBot(model_id_or_path=model_path, adapter_path=adapter_path)
+    preds = bot.predict_batch(
+        [r.prompt for r in records],
+        batch_size=batch_size,
+        show_progress=True,
+    )
+    metrics = compute_offline_metrics(records, preds)
+    _echo(metrics.format_summary())
+
+
+@app.command(name="eval-play")
+def eval_play_cmd(
+    hero: str = "equity_gto",
+    opponents: tuple[str, ...] = ("random",),
+    num_hands: int = 200,
+    starting_stack_bb: float = 25.0,
+    seed: int = 42,
+) -> None:
+    """Run a live PokerKit match and report BB/100 ± 95% CI."""
+    hero_bot = _make_bot(hero, seed=seed)
+    opp_bots = [_make_bot(o, seed=seed + 100 + i) for i, o in enumerate(opponents)]
+    result = evaluate_match(
+        hero=hero_bot,
+        opponents=opp_bots,
+        num_hands=num_hands,
+        starting_stack_bb=starting_stack_bb,
+        seed=seed,
+    )
+    _echo(result.format_summary())
+
+
+@app.command
+def play(
+    opponent: str = "equity_gto",
+    hands: int = 5,
+    starting_stack_bb: float = 25.0,
+    seed: int = 42,
+) -> None:
+    """Play interactive Heads-Up Texas Hold'em against a bot or trained LLM."""
+    opp_bot = _make_bot(opponent, seed=seed)
+    total_bb = 0.0
+    for hand_idx in range(hands):
+        hero_seat = hand_idx % 2
+        hand = HoldemHand(starting_stacks_bb=(starting_stack_bb, starting_stack_bb))
+        _echo(f"\n=== Hand {hand_idx + 1}/{hands} (You are {hand.positions[hero_seat]}) ===")
+        while not hand.is_over:
+            actor = hand.actor_index
+            if actor == hero_seat:
+                legal = hand.legal_info()
+                _echo(hand.format_prompt(hero_seat))
+                _echo(
+                    f"Legal: {sorted(legal.legal_kinds())} | "
+                    f"pot={legal.pot_bb:.1f}BB | call={legal.call_amount_bb:.1f}BB"
+                )
+                raw = input("Your action (f/x/c/a/b<amt>/r<amt>): ").strip()
+                parsed = parse_action(raw)
+                applied, ok = hand.apply(parsed if parsed is not None else Action("f"))
+                if not ok:
+                    _echo(f"  (sanitized to legal move: {applied.to_str()})")
+            else:
+                act = opp_bot.act(hand)
+                applied, _ = hand.apply(act)
+                _echo(f"  {opp_bot.name} plays: {applied.to_str()}")
+        payoff = hand.payoffs_bb()[hero_seat]
+        total_bb += payoff
+        _echo(f"Hand result: {payoff:+.1f} BB (session total: {total_bb:+.1f} BB)")

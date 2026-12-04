@@ -25,6 +25,17 @@ classifiers = [
 ]
 dependencies = [
   "cyclopts",
+  "pokerkit>=0.6",
+  "tqdm",
+]
+optional-dependencies.train = [
+  "accelerate>=1",
+  "datasets>=3",
+  "liger-kernel>=0.5",
+  "peft>=0.14",
+  "torch>=2.5",
+  "transformers>=4.51",
+  "trl>=0.16",
 ]
 urls."Bug Tracker" = "https://github.com/34j/llm-holdem-34j/issues"
 urls.Changelog = "https://github.com/34j/llm-holdem-34j/blob/main/CHANGELOG.md"
@@ -47,8 +58,14 @@ docs = [
 [tool.ruff]
 extend = ".venv/ruff.toml"
 
+[tool.codespell]
+ignore-words-list = "mape"
+
 [tool.pyproject-fmt]
 max_supported_python = "3.14"
 
 [tool.ty]
 terminal.error-on-warning = true
+
+[tool.pytest]
+ini_options.norecursedirs = [ "runs", "data", ".venv", ".git" ]
