@@ -24,8 +24,12 @@ def _load_model_and_tokenizer(
         raise ImportError(msg) from exc
 
     resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = resolved_device.startswith("cuda") and torch.cuda.is_bf16_supported()
-    dtype = torch.bfloat16 if use_bf16 else torch.float32
+    use_bf16 = resolved_device.startswith("cuda") and torch.cuda.get_device_capability()[0] >= 8
+    dtype = (
+        torch.bfloat16
+        if use_bf16
+        else (torch.float16 if resolved_device.startswith("cuda") else torch.float32)
+    )
 
     path_obj = Path(model_id_or_path)
     is_adapter_dir = (path_obj / "adapter_config.json").exists()

@@ -156,6 +156,12 @@ def _can_use_liger(*, requested: bool, torch_mod: Any, model: Any) -> bool:
     return any(shutil.which(c) is not None for c in ("gcc", "clang", "cc"))
 
 
+def _supports_native_bf16(torch_mod: Any) -> bool:
+    return bool(
+        torch_mod.cuda.is_available() and torch_mod.cuda.get_device_capability()[0] >= 8,
+    )
+
+
 def _records_to_sft_dataset(
     datasets_mod: Any,
     records: list[DecisionRecord],
@@ -189,7 +195,8 @@ def train_sft(
         _records_to_sft_dataset(datasets_mod, eval_records, eos_token) if eval_records else None
     )
 
-    use_bf16 = cfg.bf16 and torch_mod.cuda.is_available() and torch_mod.cuda.is_bf16_supported()
+    use_bf16 = cfg.bf16 and _supports_native_bf16(torch_mod)
+    use_fp16 = not use_bf16 and torch_mod.cuda.is_available()
     dtype = torch_mod.bfloat16 if use_bf16 else torch_mod.float32
     model = transformers_mod.AutoModelForCausalLM.from_pretrained(cfg.model_id, dtype=dtype)
 
@@ -209,6 +216,7 @@ def train_sft(
         max_length=cfg.max_length,
         completion_only_loss=True,
         bf16=use_bf16,
+        fp16=use_fp16,
         use_liger_kernel=_can_use_liger(
             requested=cfg.use_liger_kernel,
             torch_mod=torch_mod,
@@ -266,7 +274,8 @@ def train_grpo(
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
 
-    use_bf16 = cfg.bf16 and torch_mod.cuda.is_available() and torch_mod.cuda.is_bf16_supported()
+    use_bf16 = cfg.bf16 and _supports_native_bf16(torch_mod)
+    use_fp16 = not use_bf16 and torch_mod.cuda.is_available()
     dtype = torch_mod.bfloat16 if use_bf16 else torch_mod.float32
     base_model = transformers_mod.AutoModelForCausalLM.from_pretrained(cfg.model_id, dtype=dtype)
 
@@ -326,6 +335,7 @@ def train_grpo(
         warmup_steps=10,
         beta=cfg.beta,
         bf16=use_bf16,
+        fp16=use_fp16,
         use_liger_kernel=_can_use_liger(
             requested=cfg.use_liger_kernel,
             torch_mod=torch_mod,
