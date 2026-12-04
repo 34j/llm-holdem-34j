@@ -48,7 +48,7 @@ def _load_model_and_tokenizer(
         else:
             model = base
 
-    tok = cast(Any, tokenizer)
+    tok = cast("Any", tokenizer)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
@@ -83,6 +83,7 @@ class LLMBot:
         self,
         prompts: list[str],
         batch_size: int = 32,
+        *,
         show_progress: bool = False,
     ) -> list[str]:
         """Generate compact SpinGPT actions for a batch of prompts."""

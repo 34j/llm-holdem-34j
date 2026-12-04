@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from llm_holdem_34j.bots import CallingStationBot, EquityGTOBot, RandomBot
 from llm_holdem_34j.dataset import generate_dataset, load_jsonl, save_jsonl
 from llm_holdem_34j.metrics import compute_offline_metrics, evaluate_match
@@ -26,18 +28,18 @@ def test_offline_metrics_perfect_and_imperfect() -> None:
     """OfflineMetrics computes exact, tolerant, F1, MAE, MAPE, illegal rate, and EV regret."""
     records = generate_dataset(num_decisions=20, seed=7, mc_samples=8, show_progress=False)
     perfect = compute_offline_metrics(records, [r.completion for r in records])
-    assert perfect.exact_accuracy == 1.0
-    assert perfect.tolerant_accuracy == 1.0
-    assert perfect.illegal_rate == 0.0
-    assert perfect.mean_ev_regret_bb == 0.0
+    assert perfect.exact_accuracy == pytest.approx(1.0)
+    assert perfect.tolerant_accuracy == pytest.approx(1.0)
+    assert perfect.illegal_rate == pytest.approx(0.0)
+    assert perfect.mean_ev_regret_bb == pytest.approx(0.0)
 
     garbage = compute_offline_metrics(records, ["not_an_action"] * len(records))
-    assert garbage.exact_accuracy == 0.0
-    assert garbage.illegal_rate == 1.0
+    assert garbage.exact_accuracy == pytest.approx(0.0)
+    assert garbage.illegal_rate == pytest.approx(1.0)
 
 
 def test_grpo_verifiable_reward() -> None:
-    """Verifiable poker reward ranks optimal > suboptimal > illegal > unparseable."""
+    """Verifiable poker reward ranks optimal > suboptimal > illegal > unparsable."""
     evs = {"f": 0.0, "c": 0.8, "r2": 1.2, "a": -4.0}
     legal = ["a", "c", "f", "r"]
 
@@ -61,5 +63,5 @@ def test_evaluate_match_runs_cleanly() -> None:
     )
     assert res.num_hands == 15
     assert res.player_count == 3
-    assert res.hero_illegal_rate == 0.0
+    assert res.hero_illegal_rate == pytest.approx(0.0)
     assert "BB/100" in res.format_summary()

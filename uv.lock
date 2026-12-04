@@ -6,10 +6,10 @@ resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
@@ -801,7 +801,7 @@ dependencies = [
 train = [
     { name = "accelerate" },
     { name = "datasets" },
-    { name = "liger-kernel" },
+    { name = "liger-kernel", marker = "sys_platform == 'linux'" },
     { name = "peft" },
     { name = "torch" },
     { name = "transformers" },
@@ -822,10 +822,10 @@ docs = [
 
 [package.metadata]
 requires-dist = [
-    { name = "accelerate", marker = "extra == 'train'", specifier = ">=1.0" },
+    { name = "accelerate", marker = "extra == 'train'", specifier = ">=1" },
     { name = "cyclopts" },
-    { name = "datasets", marker = "extra == 'train'", specifier = ">=3.0" },
-    { name = "liger-kernel", marker = "extra == 'train'", specifier = ">=0.5" },
+    { name = "datasets", marker = "extra == 'train'", specifier = ">=3" },
+    { name = "liger-kernel", marker = "sys_platform == 'linux' and extra == 'train'", specifier = ">=0.5" },
     { name = "peft", marker = "extra == 'train'", specifier = ">=0.14" },
     { name = "pokerkit", specifier = ">=0.6" },
     { name = "torch", marker = "extra == 'train'", specifier = ">=2.5" },

@@ -78,18 +78,21 @@ def candidate_actions(legal: LegalActionInfo) -> list[Action]:
     if legal.can_call:
         actions.append(Action("c"))
 
-    if legal.can_bet and legal.min_bet_or_raise_bb is not None and legal.max_bet_or_raise_bb is not None:
+    if (
+        legal.can_bet
+        and legal.min_bet_or_raise_bb is not None
+        and legal.max_bet_or_raise_bb is not None
+    ):
         lo, hi = legal.min_bet_or_raise_bb, legal.max_bet_or_raise_bb
         pot = max(1.0, legal.pot_bb)
-        sizes = {
-            round(min(max(pot * frac, lo), hi), 1)
-            for frac in (0.33, 0.5, 0.75, 1.0)
-        }
-        for s in sorted(sizes):
-            if s < hi - 0.1:
-                actions.append(Action("b", s))
+        sizes = {round(min(max(pot * frac, lo), hi), 1) for frac in (0.33, 0.5, 0.75, 1.0)}
+        actions.extend(Action("b", s) for s in sorted(sizes) if s < hi - 0.1)
         actions.append(Action("a"))
-    elif legal.can_raise and legal.min_bet_or_raise_bb is not None and legal.max_bet_or_raise_bb is not None:
+    elif (
+        legal.can_raise
+        and legal.min_bet_or_raise_bb is not None
+        and legal.max_bet_or_raise_bb is not None
+    ):
         lo, hi = legal.min_bet_or_raise_bb, legal.max_bet_or_raise_bb
         pot = max(1.5, legal.pot_bb)
         current_to_call = legal.hero_bet_bb + legal.call_amount_bb
@@ -99,9 +102,7 @@ def candidate_actions(legal: LegalActionInfo) -> list[Action]:
             current_to_call + pot * 0.75,
         ]
         sizes = {round(min(max(s, lo), hi), 1) for s in raw_sizes}
-        for s in sorted(sizes):
-            if s < hi - 0.1:
-                actions.append(Action("r", s))
+        actions.extend(Action("r", s) for s in sorted(sizes) if s < hi - 0.1)
         actions.append(Action("a"))
 
     return actions
@@ -115,6 +116,7 @@ class RandomBot:
         self._rng = random.Random(seed)
 
     def act(self, hand: HoldemHand) -> Action:
+        """Choose a uniform random legal candidate action."""
         return self._rng.choice(candidate_actions(hand.legal_info()))
 
 
@@ -126,9 +128,14 @@ class CallingStationBot:
         self._rng = random.Random(seed)
 
     def act(self, hand: HoldemHand) -> Action:
+        """Check or call almost always, betting occasionally."""
         legal = hand.legal_info()
         if legal.can_check:
-            if legal.can_bet and self._rng.random() < 0.15 and legal.min_bet_or_raise_bb is not None:
+            if (
+                legal.can_bet
+                and self._rng.random() < 0.15
+                and legal.min_bet_or_raise_bb is not None
+            ):
                 return Action("b", round(legal.min_bet_or_raise_bb, 1))
             return Action("x")
         if legal.can_call:
@@ -144,13 +151,33 @@ class LooseAggressiveBot:
         self._rng = random.Random(seed)
 
     def act(self, hand: HoldemHand) -> Action:
+        """Bet and raise aggressively on most spots."""
         legal = hand.legal_info()
         r = self._rng.random()
-        if legal.can_bet and r < 0.65 and legal.min_bet_or_raise_bb is not None and legal.max_bet_or_raise_bb is not None:
-            amt = round(min(max(legal.pot_bb * 0.75, legal.min_bet_or_raise_bb), legal.max_bet_or_raise_bb), 1)
+        if (
+            legal.can_bet
+            and r < 0.65
+            and legal.min_bet_or_raise_bb is not None
+            and legal.max_bet_or_raise_bb is not None
+        ):
+            amt = round(
+                min(max(legal.pot_bb * 0.75, legal.min_bet_or_raise_bb), legal.max_bet_or_raise_bb),
+                1,
+            )
             return Action("a") if amt >= legal.max_bet_or_raise_bb - 0.1 else Action("b", amt)
-        if legal.can_raise and r < 0.45 and legal.min_bet_or_raise_bb is not None and legal.max_bet_or_raise_bb is not None:
-            amt = round(min(max(legal.min_bet_or_raise_bb * 1.5, legal.min_bet_or_raise_bb), legal.max_bet_or_raise_bb), 1)
+        if (
+            legal.can_raise
+            and r < 0.45
+            and legal.min_bet_or_raise_bb is not None
+            and legal.max_bet_or_raise_bb is not None
+        ):
+            amt = round(
+                min(
+                    max(legal.min_bet_or_raise_bb * 1.5, legal.min_bet_or_raise_bb),
+                    legal.max_bet_or_raise_bb,
+                ),
+                1,
+            )
             return Action("a") if amt >= legal.max_bet_or_raise_bb - 0.1 else Action("r", amt)
         if legal.can_check:
             return Action("x")
@@ -190,7 +217,7 @@ class EquityGTOBot:
             eq = preflop_chen_strength(hole)
             # Multiway equity discount preflop
             if active_players > 2:
-                eq = eq ** (1.0 + 0.28 * (active_players - 2))
+                eq **= 1.0 + 0.28 * (active_players - 2)
             return min(0.92, max(0.10, eq))
 
         return float(
@@ -236,7 +263,7 @@ class EquityGTOBot:
                 adj_eq = max(0.03, eff_eq - facing_pressure)
                 ev = adj_eq * (pot + call_amt) - call_amt
                 evs[key] = round(ev, 3)
-            elif act.kind in ("b", "r", "a"):
+            elif act.kind in {"b", "r", "a"}:
                 if act.kind == "a":
                     added = legal.hero_stack_bb
                 else:
@@ -245,11 +272,18 @@ class EquityGTOBot:
                 # Fold equity depends on how much new pressure is put on the opponent;
                 # raising a raise (3-bet/4-bet) gets called or 4-bet much more often.
                 prior_raises = sum(
-                    1 for rec in hand.history if rec.street_idx == street and rec.action.kind in ("b", "r", "a")
+                    1
+                    for rec in hand.history
+                    if rec.street_idx == street and rec.action.kind in {"b", "r", "a"}
                 )
                 fold_scale = 0.55**prior_raises
                 fold_eq = min(0.50, (0.04 + 0.18 * math.log1p(rel_size)) * fold_scale)
-                if street == 0 and legal.hero_stack_bb <= 10.0 and act.kind == "a" and prior_raises == 0:
+                if (
+                    street == 0
+                    and legal.hero_stack_bb <= 10.0
+                    and act.kind == "a"
+                    and prior_raises == 0
+                ):
                     # Short-stack open-shove fold equity in Spin & Go
                     fold_eq = min(0.55, fold_eq + 0.12)
                 # When called, opponent's continuing range is much stronger (especially vs raises)
@@ -259,7 +293,11 @@ class EquityGTOBot:
                 overbet_penalty = 0.0
                 if rel_size > 1.8 and eff_eq < 0.72 and legal.hero_stack_bb > 14.0:
                     overbet_penalty = 0.25 * (rel_size - 1.8) * pot
-                ev = fold_eq * pot + (1.0 - fold_eq) * (called_eq * (pot + 2.0 * added) - added) - overbet_penalty
+                ev = (
+                    fold_eq * pot
+                    + (1.0 - fold_eq) * (called_eq * (pot + 2.0 * added) - added)
+                    - overbet_penalty
+                )
                 evs[key] = round(ev, 3)
 
         return evs

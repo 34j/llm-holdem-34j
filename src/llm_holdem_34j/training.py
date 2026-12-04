@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 import os
 import shutil
 from dataclasses import dataclass
@@ -71,7 +72,7 @@ def score_poker_completion(
     pot_bb: float,
     gold_action: str,
 ) -> float:
-    """Verifiable poker reward function for GRPO.
+    """Score a poker action completion for GRPO verifiable reward.
 
     Combines:
     1. Syntax & legality reward: invalid/illegal moves receive a strong penalty (-1.5).
@@ -90,7 +91,7 @@ def score_poker_completion(
     # Check strict legality
     if parsed.kind not in legal_kinds:
         return -1.2
-    if parsed.kind in ("b", "r"):
+    if parsed.kind in {"b", "r"}:
         if parsed.amount_bb is None or min_bet_bb is None or max_bet_bb is None:
             return -1.2
         if not (min_bet_bb - 1e-6 <= parsed.amount_bb <= max_bet_bb + 1e-6):
@@ -105,14 +106,16 @@ def score_poker_completion(
         key = parsed.to_str()
         if key in action_evs:
             pred_ev = action_evs[key]
-        elif parsed.kind in ("b", "r") and parsed.amount_bb is not None:
+        elif parsed.kind in {"b", "r"} and parsed.amount_bb is not None:
             same_kind = [
                 (abs(p.amount_bb - parsed.amount_bb), ev)
                 for k, ev in action_evs.items()
-                if (p := parse_action(k)) is not None and p.kind == parsed.kind and p.amount_bb is not None
+                if (p := parse_action(k)) is not None
+                and p.kind == parsed.kind
+                and p.amount_bb is not None
             ]
             if same_kind:
-                same_kind.sort(key=lambda pair: pair[0])
+                same_kind.sort(key=operator.itemgetter(0))
                 pred_ev = same_kind[0][1]
             else:
                 pred_ev = min(action_evs.values())
@@ -127,7 +130,7 @@ def score_poker_completion(
     # Tolerant sizing bonus against expert action
     gold = parse_action(gold_action)
     if gold is not None and parsed.kind == gold.kind:
-        if gold.kind in ("b", "r") and gold.amount_bb is not None and parsed.amount_bb is not None:
+        if gold.kind in {"b", "r"} and gold.amount_bb is not None and parsed.amount_bb is not None:
             if abs(parsed.amount_bb - gold.amount_bb) <= 0.5 + 1e-6:
                 reward += 0.25
         else:
@@ -171,7 +174,7 @@ def _default_lora_config(peft_mod: Any, r: int, alpha: int, dropout: float = 0.0
     )
 
 
-def _can_use_liger(requested: bool, torch_mod: Any) -> bool:
+def _can_use_liger(*, requested: bool, torch_mod: Any) -> bool:
     if not requested or not torch_mod.cuda.is_available():
         return False
     cc = os.environ.get("CC")
@@ -180,7 +183,9 @@ def _can_use_liger(requested: bool, torch_mod: Any) -> bool:
     return any(shutil.which(c) is not None for c in ("gcc", "clang", "cc"))
 
 
-def _records_to_sft_dataset(datasets_mod: Any, records: list[DecisionRecord], eos_token: str) -> Any:
+def _records_to_sft_dataset(
+    datasets_mod: Any, records: list[DecisionRecord], eos_token: str
+) -> Any:
     rows = [
         {
             "prompt": rec.prompt,
@@ -209,7 +214,9 @@ def train_sft(
     eos_token = tokenizer.eos_token or ""
 
     train_ds = _records_to_sft_dataset(datasets_mod, train_records, eos_token)
-    eval_ds = _records_to_sft_dataset(datasets_mod, eval_records, eos_token) if eval_records else None
+    eval_ds = (
+        _records_to_sft_dataset(datasets_mod, eval_records, eos_token) if eval_records else None
+    )
 
     use_bf16 = cfg.bf16 and torch_mod.cuda.is_available() and torch_mod.cuda.is_bf16_supported()
     dtype = torch_mod.bfloat16 if use_bf16 else torch_mod.float32
@@ -231,7 +238,7 @@ def train_sft(
         max_length=cfg.max_length,
         completion_only_loss=True,
         bf16=use_bf16,
-        use_liger_kernel=_can_use_liger(cfg.use_liger_kernel, torch_mod),
+        use_liger_kernel=_can_use_liger(requested=cfg.use_liger_kernel, torch_mod=torch_mod),
         logging_steps=cfg.logging_steps,
         save_strategy="steps",
         save_steps=cfg.save_steps,
@@ -346,7 +353,7 @@ def train_grpo(
         warmup_steps=10,
         beta=cfg.beta,
         bf16=use_bf16,
-        use_liger_kernel=_can_use_liger(cfg.use_liger_kernel, torch_mod),
+        use_liger_kernel=_can_use_liger(requested=cfg.use_liger_kernel, torch_mod=torch_mod),
         logging_steps=cfg.logging_steps,
         save_strategy="steps",
         save_steps=cfg.save_steps,

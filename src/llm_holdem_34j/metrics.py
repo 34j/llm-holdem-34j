@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import math
+import operator
 import random
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from tqdm import tqdm
 
-from llm_holdem_34j.bots import Bot
-from llm_holdem_34j.dataset import DecisionRecord
 from llm_holdem_34j.engine import Action, HoldemHand, parse_action
+
+if TYPE_CHECKING:
+    from llm_holdem_34j.bots import Bot
+    from llm_holdem_34j.dataset import DecisionRecord
 
 ACTION_CLASSES: tuple[str, ...] = ("f", "x", "c", "b", "r", "a")
 
@@ -47,7 +51,7 @@ def _is_legally_valid(pred: Action | None, rec: DecisionRecord) -> bool:
         return False
     if pred.kind not in rec.legal_kinds:
         return False
-    if pred.kind in ("b", "r"):
+    if pred.kind in {"b", "r"}:
         if pred.amount_bb is None or rec.min_bet_bb is None or rec.max_bet_bb is None:
             return False
         return rec.min_bet_bb - 1e-6 <= pred.amount_bb <= rec.max_bet_bb + 1e-6
@@ -64,14 +68,14 @@ def _lookup_ev(pred: Action | None, rec: DecisionRecord) -> float:
     if key in rec.action_evs:
         return rec.action_evs[key]
     # For bet/raise sizes not in exact candidate grid, interpolate by nearest size of same kind
-    if pred.kind in ("b", "r") and pred.amount_bb is not None:
+    if pred.kind in {"b", "r"} and pred.amount_bb is not None:
         same_kind: list[tuple[float, float]] = []
         for k, ev in rec.action_evs.items():
             parsed = parse_action(k)
             if parsed is not None and parsed.kind == pred.kind and parsed.amount_bb is not None:
                 same_kind.append((abs(parsed.amount_bb - pred.amount_bb), ev))
         if same_kind:
-            same_kind.sort(key=lambda pair: pair[0])
+            same_kind.sort(key=operator.itemgetter(0))
             return same_kind[0][1]
     return min(rec.action_evs.values())
 
@@ -120,14 +124,18 @@ def compute_offline_metrics(
                 exact_hits += 1
                 tolerant_hits += 1
             elif pred is not None and pred.kind == gold.kind:
-                if gold.kind in ("b", "r") and gold.amount_bb is not None and pred.amount_bb is not None:
+                if (
+                    gold.kind in {"b", "r"}
+                    and gold.amount_bb is not None
+                    and pred.amount_bb is not None
+                ):
                     if abs(pred.amount_bb - gold.amount_bb) <= tolerance_bb + 1e-6:
                         tolerant_hits += 1
                 else:
                     tolerant_hits += 1
 
             if (
-                gold.kind in ("b", "r")
+                gold.kind in {"b", "r"}
                 and pred is not None
                 and pred.kind == gold.kind
                 and gold.amount_bb is not None
@@ -178,7 +186,8 @@ class MatchResult:
     def format_summary(self) -> str:
         """Render a concise match summary."""
         return (
-            f"{self.hero_name} vs {self.opponent_name} ({self.player_count}p, {self.num_hands} hands): "
+            f"{self.hero_name} vs {self.opponent_name} "
+            f"({self.player_count}p, {self.num_hands} hands): "
             f"{self.bb_per_100:+.1f} ± {self.ci95_bb_per_100:.1f} BB/100 "
             f"(illegal={self.hero_illegal_rate * 100:.2f}%, decisions={self.hero_decisions})"
         )
@@ -190,6 +199,7 @@ def evaluate_match(
     num_hands: int = 200,
     starting_stack_bb: float = 25.0,
     seed: int = 42,
+    *,
     show_progress: bool = True,
 ) -> MatchResult:
     """Evaluate a hero bot against 1 (HU) or 2 (Spin & Go) opponents.
@@ -207,10 +217,8 @@ def evaluate_match(
     pbar = tqdm(range(num_hands), desc=f"{hero.name} vs {opp_label}", disable=not show_progress)
     for hand_idx in pbar:
         hero_seat = hand_idx % player_count
-        seats: list[Bot] = []
         opp_iter = iter(opponents)
-        for s in range(player_count):
-            seats.append(hero if s == hero_seat else next(opp_iter))
+        seats: list[Bot] = [hero if s == hero_seat else next(opp_iter) for s in range(player_count)]
 
         # Slight stack variation around starting_stack_bb for realistic coverage
         jitter = rng.uniform(0.8, 1.2)

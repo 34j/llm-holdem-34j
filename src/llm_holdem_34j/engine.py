@@ -82,7 +82,7 @@ class Action:
 
     def to_str(self) -> str:
         """Render action in compact SpinGPT vocabulary."""
-        if self.kind in ("b", "r") and self.amount_bb is not None:
+        if self.kind in {"b", "r"} and self.amount_bb is not None:
             return f"{self.kind}{format_bb(self.amount_bb)}"
         return self.kind
 
@@ -98,14 +98,14 @@ def parse_action(text: str) -> Action | None:
         return None
     kind = match.group("kind").lower()
     raw_amt = match.group("amount")
-    if kind in ("b", "r"):
+    if kind in {"b", "r"}:
         if raw_amt is None:
             return None
         amount = float(raw_amt)
         if amount <= 0:
             return None
-        return Action(kind=cast(ActionKind, kind), amount_bb=round(amount, 1))
-    return Action(kind=cast(ActionKind, kind), amount_bb=None)
+        return Action(kind=cast("ActionKind", kind), amount_bb=round(amount, 1))
+    return Action(kind=cast("ActionKind", kind), amount_bb=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +209,7 @@ def sanitize_action(
         return Action("c"), False
     if kind == "f" and legal.can_check:
         return Action("x"), False
-    if kind in ("a", "b", "r") and legal.can_call:
+    if kind in {"a", "b", "r"} and legal.can_call:
         return Action("c"), False
     if legal.can_check:
         return Action("x"), False
@@ -241,12 +241,12 @@ class HoldemHand:
 
         self.state: State = NoLimitTexasHoldem.create_state(
             _AUTOMATIONS,
-            True,
-            ante_chips,
-            (CHIPS_PER_BB // 2, CHIPS_PER_BB),
-            CHIPS_PER_BB,
-            starting_chips,
-            self.player_count,
+            ante_trimming_status=True,
+            raw_antes=ante_chips,
+            raw_blinds_or_straddles=(CHIPS_PER_BB // 2, CHIPS_PER_BB),
+            min_bet=CHIPS_PER_BB,
+            raw_starting_stacks=starting_chips,
+            player_count=self.player_count,
         )
         self.history: list[_RecordedAction] = []
 
@@ -311,7 +311,7 @@ class HoldemHand:
 
         if safe_action.kind == "f":
             self.state.fold()
-        elif safe_action.kind in ("x", "c"):
+        elif safe_action.kind in {"x", "c"}:
             self.state.check_or_call()
         elif safe_action.kind == "a":
             max_amt = self.state.max_completion_betting_or_raising_to_amount
@@ -319,7 +319,7 @@ class HoldemHand:
                 self.state.complete_bet_or_raise_to(max_amt)
             else:
                 self.state.check_or_call()
-        elif safe_action.kind in ("b", "r"):
+        elif safe_action.kind in {"b", "r"}:
             target_chips = bb_to_chips(safe_action.amount_bb or 0.0)
             lo = self.state.min_completion_betting_or_raising_to_amount or target_chips
             hi = self.state.max_completion_betting_or_raising_to_amount or target_chips
@@ -330,7 +330,9 @@ class HoldemHand:
                 safe_action = Action(safe_action.kind, round(chips_to_bb(clamped), 1))
             self.state.complete_bet_or_raise_to(clamped)
 
-        self.history.append(_RecordedAction(street_idx=street, player_idx=actor, action=safe_action))
+        self.history.append(
+            _RecordedAction(street_idx=street, player_idx=actor, action=safe_action)
+        )
         return safe_action, was_legal
 
     def payoffs_bb(self) -> tuple[float, ...]:
@@ -341,7 +343,8 @@ class HoldemHand:
         """Encode the current decision point in SpinGPT's compact instruction format.
 
         Example:
-            ``pos:H=BTN stacks:H=25.0,SB=25.0,BB=25.0 hand:TsQs | pre:H r2,SB c,BB f | flop:4h7s6c SB b1 H:``
+            ``pos:H=BTN stacks:H=25.0,SB=25.0,BB=25.0 hand:TsQs | pre:H r2,SB c H:``
+
         """
         hero = self.actor_index if hero_idx is None else hero_idx
         hero_pos = self.positions[hero]
@@ -351,9 +354,11 @@ class HoldemHand:
 
         # Order stacks with Hero first, then remaining players in seat order
         stack_parts = [f"H={self.starting_stacks_bb[hero]:.1f}"]
-        for idx in range(self.player_count):
-            if idx != hero:
-                stack_parts.append(f"{self.positions[idx]}={self.starting_stacks_bb[idx]:.1f}")
+        stack_parts.extend(
+            f"{self.positions[idx]}={self.starting_stacks_bb[idx]:.1f}"
+            for idx in range(self.player_count)
+            if idx != hero
+        )
 
         cards_str = "".join(card_to_str(c) for c in self.hole_cards(hero))
         header = f"pos:H={hero_pos} stacks:{','.join(stack_parts)} hand:{cards_str}"
@@ -370,11 +375,19 @@ class HoldemHand:
         segments = [header]
         for s_idx in range(cur_street + 1):
             s_name = STREET_NAMES[s_idx]
-            s_actions = [f"{label(r.player_idx)} {r.action.to_str()}" for r in self.history if r.street_idx == s_idx]
+            s_actions = [
+                f"{label(r.player_idx)} {r.action.to_str()}"
+                for r in self.history
+                if r.street_idx == s_idx
+            ]
             board_tok = street_boards[s_idx]
             prefix = f"{s_name}:{board_tok}" if board_tok else f"{s_name}:"
             if s_actions:
-                body = f"{prefix} {','.join(s_actions)}" if board_tok else f"{prefix}{','.join(s_actions)}"
+                body = (
+                    f"{prefix} {','.join(s_actions)}"
+                    if board_tok
+                    else f"{prefix}{','.join(s_actions)}"
+                )
             else:
                 body = prefix
             segments.append(body)

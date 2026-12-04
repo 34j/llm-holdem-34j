@@ -57,7 +57,7 @@ def _sample_stacks(rng: random.Random, player_count: int) -> tuple[float, ...]:
     if regime < 0.75:
         # Short-stack push/fold / late-stage Spin & Go
         return tuple(round(rng.uniform(4.0, 15.0), 1) for _ in range(player_count))
-    # Deeper stacks (30–60 BB)
+    # Deeper stacks (30-60 BB)
     return tuple(round(rng.uniform(25.0, 60.0), 1) for _ in range(player_count))
 
 
@@ -66,6 +66,7 @@ def generate_dataset(
     seed: int = 42,
     mc_samples: int = 32,
     three_handed_ratio: float = 0.65,
+    *,
     show_progress: bool = True,
 ) -> list[DecisionRecord]:
     """Generate SpinGPT-formatted decisions with per-action EV annotations.
@@ -105,7 +106,7 @@ def generate_dataset(
             actor = hand.actor_index
             bot = seat_bots[actor]
 
-            # Record decisions whenever the teacher (or 35% of opponent spots, labeled by teacher) acts
+            # Record teacher decisions (plus 35% of opponent spots labeled by teacher)
             should_record = bot is teacher_mixed or rng.random() < 0.35
             if should_record:
                 legal = hand.legal_info()
