@@ -173,10 +173,27 @@ def _records_to_sft_dataset(
     return datasets_mod.Dataset.from_list(rows)
 
 
+def _latest_checkpoint(output_dir: Path) -> str | None:
+    """Return the latest Hugging Face trainer checkpoint directory, if any."""
+    if not output_dir.exists():
+        return None
+    ckpts = sorted(
+        (p for p in output_dir.glob("checkpoint-*") if p.is_dir()),
+        key=lambda p: (
+            int(p.name.rsplit("-", maxsplit=1)[-1])
+            if p.name.rsplit("-", maxsplit=1)[-1].isdigit()
+            else -1
+        ),
+    )
+    return str(ckpts[-1]) if ckpts else None
+
+
 def train_sft(
     train_path: str | Path,
     eval_path: str | Path | None = None,
     config: SFTTrainConfig | None = None,
+    *,
+    resume: bool = True,
 ) -> Path:
     """Run Stage 1 LoRA Supervised Fine-Tuning with TRL SFTTrainer."""
     cfg = config or SFTTrainConfig()
@@ -240,7 +257,8 @@ def train_sft(
         processing_class=tokenizer,
         peft_config=_default_lora_config(peft_mod, cfg.lora_r, cfg.lora_alpha, cfg.lora_dropout),
     )
-    trainer.train()
+    resume_ckpt = _latest_checkpoint(out_dir) if resume else None
+    trainer.train(resume_from_checkpoint=resume_ckpt)
     trainer.save_model(str(out_dir))
     tokenizer.save_pretrained(str(out_dir))
     return out_dir
@@ -249,6 +267,8 @@ def train_sft(
 def train_grpo(
     train_path: str | Path,
     config: GRPOTrainConfig | None = None,
+    *,
+    resume: bool = True,
 ) -> Path:
     """Run Stage 2 online RL with TRL GRPOTrainer and verifiable poker rewards."""
     cfg = config or GRPOTrainConfig()
@@ -357,7 +377,8 @@ def train_grpo(
         processing_class=tokenizer,
         peft_config=_default_lora_config(peft_mod, cfg.lora_r, cfg.lora_alpha, dropout=0.0),
     )
-    trainer.train()
+    resume_ckpt = _latest_checkpoint(out_dir) if resume else None
+    trainer.train(resume_from_checkpoint=resume_ckpt)
 
     if cfg.sft_adapter_dir is not None and Path(cfg.sft_adapter_dir).exists():
         merged = trainer.model.merge_and_unload()  # type: ignore[union-attr]

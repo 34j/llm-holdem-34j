@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import operator
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -195,7 +196,7 @@ class MatchResult:
 
 def evaluate_match(
     hero: Bot,
-    opponents: list[Bot],
+    opponents: Sequence[Bot],
     num_hands: int = 200,
     starting_stack_bb: float = 25.0,
     seed: int = 42,

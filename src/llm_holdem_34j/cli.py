@@ -15,7 +15,12 @@ from llm_holdem_34j.bots import (
     LooseAggressiveBot,
     RandomBot,
 )
-from llm_holdem_34j.dataset import generate_dataset, load_jsonl, save_jsonl
+from llm_holdem_34j.dataset import (
+    generate_dagger_dataset,
+    generate_dataset,
+    load_jsonl,
+    save_jsonl,
+)
 from llm_holdem_34j.engine import Action, HoldemHand, parse_action
 from llm_holdem_34j.metrics import compute_offline_metrics, evaluate_match
 from llm_holdem_34j.training import (
@@ -79,6 +84,28 @@ def generate(
     )
     saved = save_jsonl(records, output)
     _echo(f"Saved {len(records)} decisions to {saved}")
+
+
+@app.command(name="generate-dagger")
+def generate_dagger_cmd(
+    model_path: str,
+    output: Path = Path("data/dagger.jsonl"),
+    num_decisions: int = 5_000,
+    seed: int = 777,
+    mc_samples: int = 64,
+    three_handed_ratio: float = 0.65,
+) -> None:
+    """Collect on-policy DAgger decisions visited by a trained model, labeled by EquityGTOBot."""
+    policy_bot = _make_bot(model_path, seed=seed)
+    records = generate_dagger_dataset(
+        policy_bot=policy_bot,
+        num_decisions=num_decisions,
+        seed=seed,
+        mc_samples=mc_samples,
+        three_handed_ratio=three_handed_ratio,
+    )
+    saved = save_jsonl(records, output)
+    _echo(f"Saved {len(records)} DAgger decisions to {saved}")
 
 
 @app.command(name="train-sft")

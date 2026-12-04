@@ -164,6 +164,66 @@ def generate_dataset(
     return records
 
 
+def generate_dagger_dataset(
+    policy_bot: Bot,
+    num_decisions: int = 5_000,
+    seed: int = 777,
+    mc_samples: int = 64,
+    three_handed_ratio: float = 0.65,
+    *,
+    show_progress: bool = True,
+) -> list[DecisionRecord]:
+    """Collect on-policy decisions visited by ``policy_bot``, labeled by EquityGTOBot.
+
+    Reduces train/play covariate shift (DAgger) by focusing teacher labels on the
+    exact game states reached by the current LLM policy.
+    """
+    rng = random.Random(seed)
+    teacher = EquityGTOBot(mc_samples=mc_samples, temperature=0.0, seed=seed)
+    opponents: list[Bot] = [
+        EquityGTOBot(mc_samples=mc_samples, temperature=0.15, seed=seed + 1),
+        CallingStationBot(seed=seed + 2),
+        LooseAggressiveBot(seed=seed + 3),
+        RandomBot(seed=seed + 4),
+    ]
+
+    records: list[DecisionRecord] = []
+    pbar = tqdm(total=num_decisions, desc="DAgger on-policy collection", disable=not show_progress)
+
+    while len(records) < num_decisions:
+        player_count = 3 if rng.random() < three_handed_ratio else 2
+        hand = HoldemHand(starting_stacks_bb=_sample_stacks(rng, player_count))
+        hero_seat = rng.randrange(player_count)
+        seat_bots: list[Bot] = [
+            policy_bot if idx == hero_seat else rng.choice(opponents) for idx in range(player_count)
+        ]
+
+        while not hand.is_over and len(records) < num_decisions:
+            actor = hand.actor_index
+            if actor == hero_seat:
+                legal = hand.legal_info()
+                evs = teacher.evaluate_actions(hand)
+                best_action_str = max(evs, key=lambda k: evs[k])
+                records.append(
+                    DecisionRecord(
+                        prompt=hand.format_prompt(actor),
+                        completion=best_action_str,
+                        action_evs=evs,
+                        legal_kinds=sorted(legal.legal_kinds()),
+                        min_bet_bb=legal.min_bet_or_raise_bb,
+                        max_bet_bb=legal.max_bet_or_raise_bb,
+                        pot_bb=round(legal.pot_bb, 1),
+                        player_count=player_count,
+                        street=hand.street_index,
+                    )
+                )
+                pbar.update(1)
+            hand.apply(seat_bots[actor].act(hand))
+
+    pbar.close()
+    return records
+
+
 def save_jsonl(records: list[DecisionRecord], path: str | Path) -> Path:
     """Write decision records to a JSONL file."""
     out_path = Path(path)

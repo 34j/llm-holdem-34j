@@ -7,9 +7,14 @@ from pathlib import Path
 import pytest
 
 from llm_holdem_34j.bots import CallingStationBot, EquityGTOBot, RandomBot
-from llm_holdem_34j.dataset import generate_dataset, load_jsonl, save_jsonl
+from llm_holdem_34j.dataset import (
+    generate_dagger_dataset,
+    generate_dataset,
+    load_jsonl,
+    save_jsonl,
+)
 from llm_holdem_34j.metrics import compute_offline_metrics, evaluate_match
-from llm_holdem_34j.training import score_poker_completion
+from llm_holdem_34j.training import _latest_checkpoint, score_poker_completion
 
 
 def test_dataset_generate_and_jsonl_roundtrip(tmp_path: Path) -> None:
@@ -66,3 +71,22 @@ def test_evaluate_match_runs_cleanly() -> None:
     assert res.player_count == 3
     assert res.hero_illegal_rate == pytest.approx(0.0)
     assert "BB/100" in res.format_summary()
+
+
+def test_latest_checkpoint_and_dagger(tmp_path: Path) -> None:
+    """Checkpoint discovery picks highest step and DAgger collects valid on-policy records."""
+    assert _latest_checkpoint(tmp_path / "missing") is None
+    (tmp_path / "checkpoint-50").mkdir()
+    (tmp_path / "checkpoint-200").mkdir()
+    (tmp_path / "checkpoint-100").mkdir()
+    assert _latest_checkpoint(tmp_path) == str(tmp_path / "checkpoint-200")
+
+    recs = generate_dagger_dataset(
+        policy_bot=CallingStationBot(seed=5),
+        num_decisions=12,
+        seed=5,
+        mc_samples=8,
+        show_progress=False,
+    )
+    assert len(recs) == 12
+    assert all(r.prompt.endswith(" H:") for r in recs)

@@ -7,7 +7,13 @@ from llm_holdem_34j.bots import (
     LooseAggressiveBot,
     RandomBot,
 )
-from llm_holdem_34j.dataset import DecisionRecord, generate_dataset, load_jsonl, save_jsonl
+from llm_holdem_34j.dataset import (
+    DecisionRecord,
+    generate_dagger_dataset,
+    generate_dataset,
+    load_jsonl,
+    save_jsonl,
+)
 from llm_holdem_34j.engine import (
     Action,
     HoldemHand,
@@ -50,6 +56,7 @@ __all__ = [
     "__version__",
     "compute_offline_metrics",
     "evaluate_match",
+    "generate_dagger_dataset",
     "generate_dataset",
     "load_jsonl",
     "parse_action",
