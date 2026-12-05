@@ -7,6 +7,8 @@ import threading
 import urllib.request
 from http.server import ThreadingHTTPServer
 
+import pytest
+
 from llm_holdem_34j.web import GameSession, make_handler
 
 
@@ -25,6 +27,22 @@ def test_game_session_flow_2p_and_3p() -> None:
     st3 = sess.configure(player_count=3, opponent="random", reset_stats=True)
     assert st3["player_count"] == 3
     assert len(st3["players"]) == 3
+
+    st6 = sess.configure(
+        player_count=6,
+        opponent="allin_maniac",
+        rake_pct=0.05,
+        tournament_id="turbo_4k_5m",
+        pace=2.0,
+        reset_stats=True,
+    )
+    assert st6["player_count"] == 6
+    assert len(st6["players"]) == 6
+    assert st6["rake_pct"] == pytest.approx(0.05)
+    assert st6["tournament"] is not None
+    assert st6["tournament"]["id"] == "turbo_4k_5m"
+    assert st6["tournament"]["pace"] == pytest.approx(2.0)
+    assert isinstance(st6["recent_actions"], list)
 
 
 def test_web_http_endpoints() -> None:

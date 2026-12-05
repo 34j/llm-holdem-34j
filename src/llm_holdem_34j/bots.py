@@ -186,6 +186,45 @@ class LooseAggressiveBot:
         return Action("f")
 
 
+class AllInManiacBot:
+    """Extreme maniac that shoves all-in on almost every decision (tests HUD adaptation)."""
+
+    def __init__(self, seed: int | None = None, name: str = "allin_maniac") -> None:
+        self.name = name
+        self._rng = random.Random(seed)
+
+    def act(self, hand: HoldemHand) -> Action:
+        """Shove all-in whenever legal, otherwise call."""
+        legal = hand.legal_info()
+        if (legal.can_bet or legal.can_raise) and self._rng.random() < 0.90:
+            return Action("a")
+        if legal.can_call:
+            return Action("c")
+        return Action("x") if legal.can_check else Action("f")
+
+
+class NitBot:
+    """Ultra-tight player that only continues with premium hands."""
+
+    def __init__(self, seed: int | None = None, name: str = "nit") -> None:
+        self.name = name
+        self._rng = random.Random(seed)
+
+    def act(self, hand: HoldemHand) -> Action:
+        """Fold marginal spots and only raise/call with very strong hands."""
+        legal = hand.legal_info()
+        strength = preflop_chen_strength(hand.hole_cards(hand.actor_index))
+        if legal.can_check:
+            if strength >= 0.72 and legal.can_bet and legal.min_bet_or_raise_bb is not None:
+                return Action("b", round(max(legal.min_bet_or_raise_bb, legal.pot_bb * 0.5), 1))
+            return Action("x")
+        if strength >= 0.76 and legal.can_raise and legal.min_bet_or_raise_bb is not None:
+            return Action("r", round(legal.min_bet_or_raise_bb * 1.2, 1))
+        if strength >= 0.66 and legal.can_call:
+            return Action("c")
+        return Action("f")
+
+
 class EquityGTOBot:
     """Monte-Carlo equity + pot-odds + position/stack-depth EV teacher bot.
 
@@ -242,8 +281,29 @@ class EquityGTOBot:
 
         pot = max(0.5, legal.pot_bb)
         pos = hand.positions[hero]
-        in_position = pos == "BTN"
+        in_position = pos in {"BTN", "CO"}
         pos_bonus = 0.03 if in_position else -0.015
+
+        # Adjust effective equity using rolling opponent HUD stats (if available)
+        # Against an always-all-in maniac, their range is wide (~random), so hero's equity holds up.
+        # Against a nit, their aggressive range is very tight, so hero needs stronger hands.
+        hud_shove_max = 0
+        hud_vpip_avg = 0.0
+        hud_count = 0
+        for idx, stats in hand.seat_hud.items():
+            if idx != hero and hand.state.statuses[idx] and stats.hands >= 3:
+                hud_shove_max = max(hud_shove_max, stats.shove_pct)
+                hud_vpip_avg += stats.vpip_pct
+                hud_count += 1
+        maniac_factor = max(0.0, (hud_shove_max - 25) / 75.0) if hud_count else 0.0
+        nit_factor = max(0.0, (22.0 - hud_vpip_avg / hud_count) / 22.0) if hud_count else 0.0
+
+        # Effective rake multiplier reduces pot won on postflop showdowns
+        rake_keep = 1.0 - min(0.15, hand.rake_pct) if hand.street_index > 0 else 1.0
+        eff_pot = pot * rake_keep
+
+        # Tournament urgency: when blinds are high relative to stack, tighten/push appropriately
+        tourn_short = bool(hand.tournament_tag) and legal.hero_stack_bb <= 12.0
         eff_eq = min(0.98, max(0.02, eq + pos_bonus))
         street = hand.street_index
 
@@ -253,15 +313,15 @@ class EquityGTOBot:
             if act.kind == "f":
                 evs[key] = 0.0
             elif act.kind == "x":
-                # Checking realizes equity minus slight OOP realization penalty
                 realization = 0.96 if in_position else 0.88
-                evs[key] = round(eff_eq * realization * pot, 3)
+                evs[key] = round(eff_eq * realization * eff_pot, 3)
             elif act.kind == "c":
                 call_amt = legal.call_amount_bb
-                # Opponent's bet narrows their range slightly
-                facing_pressure = min(0.14, 0.06 * (call_amt / max(1.0, pot)))
+                # Facing a maniac shove, range narrowing is near zero; facing a nit, it is severe
+                base_pressure = min(0.14, 0.06 * (call_amt / max(1.0, pot)))
+                facing_pressure = base_pressure * (1.0 - 0.85 * maniac_factor) + 0.12 * nit_factor
                 adj_eq = max(0.03, eff_eq - facing_pressure)
-                ev = adj_eq * (pot + call_amt) - call_amt
+                ev = adj_eq * (eff_pot + call_amt * rake_keep) - call_amt
                 evs[key] = round(ev, 3)
             elif act.kind in {"b", "r", "a"}:
                 if act.kind == "a":
@@ -269,33 +329,37 @@ class EquityGTOBot:
                 else:
                     added = max(0.1, (act.amount_bb or 1.0) - legal.hero_bet_bb)
                 rel_size = added / max(1.0, pot)
-                # Fold equity depends on how much new pressure is put on the opponent;
-                # raising a raise (3-bet/4-bet) gets called or 4-bet much more often.
                 prior_raises = sum(
                     1
                     for rec in hand.history
                     if rec.street_idx == street and rec.action.kind in {"b", "r", "a"}
                 )
                 fold_scale = 0.55**prior_raises
-                fold_eq = min(0.50, (0.04 + 0.18 * math.log1p(rel_size)) * fold_scale)
+                # Nits fold more; maniacs fold less
+                hud_fold_mult = (1.0 + 0.35 * nit_factor) * (1.0 - 0.55 * maniac_factor)
+                fold_eq = min(
+                    0.55, (0.04 + 0.18 * math.log1p(rel_size)) * fold_scale * hud_fold_mult
+                )
                 if (
                     street == 0
-                    and legal.hero_stack_bb <= 10.0
+                    and (legal.hero_stack_bb <= 10.0 or tourn_short)
                     and act.kind == "a"
                     and prior_raises == 0
                 ):
-                    # Short-stack open-shove fold equity in Spin & Go
-                    fold_eq = min(0.55, fold_eq + 0.12)
-                # When called, opponent's continuing range is much stronger (especially vs raises)
-                range_penalty = min(0.24, 0.08 + 0.06 * prior_raises + 0.05 * math.log1p(rel_size))
+                    fold_eq = min(0.58, fold_eq + 0.12)
+                range_penalty = min(
+                    0.24,
+                    (0.08 + 0.06 * prior_raises + 0.05 * math.log1p(rel_size))
+                    * (1.0 - 0.65 * maniac_factor)
+                    + 0.08 * nit_factor,
+                )
                 called_eq = max(0.04, eff_eq - range_penalty)
-                # Penalize massive overbets unless hand is very strong or short-stacked
                 overbet_penalty = 0.0
                 if rel_size > 1.8 and eff_eq < 0.72 and legal.hero_stack_bb > 14.0:
                     overbet_penalty = 0.25 * (rel_size - 1.8) * pot
                 ev = (
                     fold_eq * pot
-                    + (1.0 - fold_eq) * (called_eq * (pot + 2.0 * added) - added)
+                    + (1.0 - fold_eq) * (called_eq * (eff_pot + 2.0 * added * rake_keep) - added)
                     - overbet_penalty
                 )
                 evs[key] = round(ev, 3)

@@ -13,20 +13,21 @@ from typing import Any
 from llm_holdem_34j.dataset import DecisionRecord, load_jsonl
 from llm_holdem_34j.engine import Action, parse_action
 
-DEFAULT_MODEL_ID: str = "Qwen/Qwen3.5-0.8B"
+DEFAULT_MODEL_ID: str = "MinimaLabs/KLM-1.6-Chat"
 
 
 @dataclass(slots=True)
 class SFTTrainConfig:
-    """Configuration for Stage 1 Supervised Fine-Tuning (LoRA)."""
+    """Configuration for Stage 1 Supervised Fine-Tuning (Full FT or LoRA)."""
 
     model_id: str = DEFAULT_MODEL_ID
     output_dir: str = "runs/sft"
     epochs: float = 2.0
-    batch_size: int = 16
+    batch_size: int = 32
     grad_accum: int = 2
     learning_rate: float = 2e-4
-    max_length: int = 160
+    max_length: int = 256
+    full_finetune: bool = True
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.05
@@ -34,7 +35,7 @@ class SFTTrainConfig:
     bf16: bool = True
     seed: int = 42
     logging_steps: int = 25
-    save_steps: int = 200
+    save_steps: int = 500
     max_steps: int = -1
 
 
@@ -52,6 +53,7 @@ class GRPOTrainConfig:
     learning_rate: float = 1e-5
     beta: float = 0.10
     max_completion_length: int = 8
+    full_finetune: bool = True
     lora_r: int = 16
     lora_alpha: int = 32
     use_liger_kernel: bool = True
@@ -147,13 +149,142 @@ def _default_lora_config(peft_mod: Any, r: int, alpha: int, dropout: float = 0.0
 def _can_use_liger(*, requested: bool, torch_mod: Any, model: Any) -> bool:
     if not requested or not torch_mod.cuda.is_available():
         return False
-    model_type = getattr(getattr(model, "config", None), "model_type", "")
-    if "qwen3_5" in str(model_type):
+    model_type = str(getattr(getattr(model, "config", None), "model_type", ""))
+    if "qwen3_5" in model_type or "klm" in model_type:
         return False
     cc = os.environ.get("CC")
     if cc and Path(cc).exists():
         return True
     return any(shutil.which(c) is not None for c in ("gcc", "clang", "cc"))
+
+
+def _patch_klm_autograd(model: Any, torch_mod: Any) -> None:
+    """Make MinimaLabs/KLM-1.6-Chat autograd-safe and memory-efficient for training.
+
+    Replaces KLM's in-place ``AttnResSources`` buffer with an out-of-place list stack
+    and wraps its pure-Python ``recurrence`` loop with activation checkpointing.
+    """
+    if model is None or "klm" not in type(model).__name__.lower():
+        return
+    import sys
+
+    klm_mod: Any = sys.modules.get(type(model).__module__)
+    if klm_mod is None or getattr(klm_mod, "_llm_holdem_patched", False):
+        return
+
+    f_mod = torch_mod.nn.functional
+    ckpt_fn = torch_mod.utils.checkpoint.checkpoint
+
+    class _AutogradAttnResSources:
+        def __init__(self, first: Any, _capacity: int, eps: float) -> None:
+            self.values = [first]
+            self.normed = [f_mod.rms_norm(first.float(), (first.shape[-1],), eps=eps)]
+            self.eps = eps
+
+        def _norm(self, v: Any) -> Any:
+            return f_mod.rms_norm(v.float(), (v.shape[-1],), eps=self.eps)
+
+        def add(self, v: Any) -> None:
+            self.values.append(v)
+            self.normed.append(self._norm(v))
+
+        def mix(self, query: Any, partial: Any = None) -> Any:
+            n = len(self.values)
+            with torch_mod.autocast(query.device.type, enabled=False):
+                scores = [v_n @ query for v_n in self.normed]
+                if partial is not None:
+                    scores.append(self._norm(partial) @ query)
+                weights = torch_mod.stack(scores, dim=-1).softmax(-1)
+            out = weights[..., 0:1].to(self.values[0].dtype) * self.values[0]
+            for idx in range(1, n):
+                v = self.values[idx]
+                out += weights[..., idx : idx + 1].to(v.dtype) * v
+            if partial is not None:
+                out += weights[..., n:].to(partial.dtype) * partial
+            return out
+
+    klm_mod.AttnResSources = _AutogradAttnResSources  # type: ignore[attr-defined]
+    orig_rec = getattr(klm_mod, "recurrence", None)
+    if orig_rec is not None:
+
+        def _ckpt_rec(*args: Any) -> Any:
+            if torch_mod.is_grad_enabled() and args[-1] is None:
+                return ckpt_fn(
+                    lambda *a: orig_rec(*a, None),
+                    *args[:-1],
+                    use_reentrant=False,
+                )
+            return orig_rec(*args)
+
+        klm_mod.recurrence = _ckpt_rec  # type: ignore[attr-defined]
+    klm_mod._llm_holdem_patched = True  # type: ignore[attr-defined]
+
+
+def _patch_klm_fused_lm_head(model: Any, torch_mod: Any) -> None:
+    """Replace TRL's fused_lm_head hook for KLMForCausalLM (backbone returns logits)."""
+    if model is None or "klm" not in type(model).__name__.lower():
+        return
+    _patch_klm_autograd(model, torch_mod)
+    import types
+
+    from trl.trainer.utils import FusedCausalLMOutput
+
+    orig_cls_forward = type(model).forward
+
+    def _klm_fused_forward(
+        self: Any,
+        *args: Any,
+        fused_lm_head: bool = False,
+        labels: Any = None,
+        shift_labels: Any = None,
+        num_items_in_batch: Any = None,
+        temperature: float = 1.0,
+        **_extra: Any,
+    ) -> Any:
+        if not fused_lm_head:
+            if labels is not None:
+                _extra["labels"] = labels
+            return orig_cls_forward(self, *args, **_extra)
+
+        _extra["use_cache"] = False
+        _extra.pop("support_ids", None)
+        _extra.pop("score_ids", None)
+        _extra.pop("router_aux_loss_coef", None)
+        # KLM only accepts purely left- or right-padded attention masks; GRPO
+        # concatenates left-padded prompts with right-padded completions.
+        attn_mask = _extra.get("attention_mask")
+        if attn_mask is not None:
+            m_bool = attn_mask.bool()
+            is_left = bool((m_bool[:, 1:] >= m_bool[:, :-1]).all())
+            is_right = bool((m_bool[:, 1:] <= m_bool[:, :-1]).all())
+            if not is_left and not is_right:
+                _extra["attention_mask"] = None
+        out = orig_cls_forward(self, *args, **_extra)
+        logits = out.logits
+        if shift_labels is None:
+            logits = logits[:, :-1]
+            tgt = labels[:, 1:]
+        else:
+            tgt = shift_labels
+        mask = tgt != -100
+        scaled = logits.float() / float(temperature)
+        log_probs_all = torch_mod.nn.functional.log_softmax(scaled, dim=-1)
+        safe_tgt = tgt.clamp(min=0).unsqueeze(-1)
+        log_probs = log_probs_all.gather(-1, safe_tgt).squeeze(-1) * mask
+        probs = log_probs_all.exp()
+        entropy = (-(probs * log_probs_all).sum(dim=-1)) * mask
+        is_top1 = (logits.argmax(dim=-1) == tgt) & mask
+        denom = mask.sum().clamp(min=1) if num_items_in_batch is None else num_items_in_batch
+        loss = -log_probs.sum() / denom
+        return FusedCausalLMOutput(
+            loss=loss,
+            log_probs=log_probs,
+            entropy=entropy,
+            is_top1=is_top1,
+            label_mask=mask,
+        )
+
+    model.forward = types.MethodType(_klm_fused_forward, model)
 
 
 def _supports_native_bf16(torch_mod: Any) -> bool:
@@ -202,7 +333,10 @@ def train_sft(
     train_records = load_jsonl(train_path)
     eval_records = load_jsonl(eval_path) if eval_path is not None else None
 
-    tokenizer = transformers_mod.AutoTokenizer.from_pretrained(cfg.model_id)
+    tokenizer = transformers_mod.AutoTokenizer.from_pretrained(
+        cfg.model_id,
+        trust_remote_code=True,
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     eos_token = tokenizer.eos_token or ""
@@ -215,7 +349,11 @@ def train_sft(
     use_bf16 = cfg.bf16 and _supports_native_bf16(torch_mod)
     use_fp16 = not use_bf16 and torch_mod.cuda.is_available()
     dtype = torch_mod.bfloat16 if use_bf16 else torch_mod.float32
-    model = transformers_mod.AutoModelForCausalLM.from_pretrained(cfg.model_id, dtype=dtype)
+    model = transformers_mod.AutoModelForCausalLM.from_pretrained(
+        cfg.model_id,
+        dtype=dtype,
+        trust_remote_code=True,
+    )
 
     out_dir = Path(cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -234,6 +372,7 @@ def train_sft(
         completion_only_loss=True,
         bf16=use_bf16,
         fp16=use_fp16,
+        gradient_checkpointing=bool(getattr(model, "supports_gradient_checkpointing", False)),
         use_liger_kernel=_can_use_liger(
             requested=cfg.use_liger_kernel,
             torch_mod=torch_mod,
@@ -249,14 +388,20 @@ def train_sft(
         seed=cfg.seed,
     )
 
+    peft_cfg = (
+        None
+        if cfg.full_finetune
+        else _default_lora_config(peft_mod, cfg.lora_r, cfg.lora_alpha, cfg.lora_dropout)
+    )
     trainer = trl_mod.SFTTrainer(
         model=model,
         args=sft_args,
         train_dataset=train_ds,
         eval_dataset=eval_ds,
         processing_class=tokenizer,
-        peft_config=_default_lora_config(peft_mod, cfg.lora_r, cfg.lora_alpha, cfg.lora_dropout),
+        peft_config=peft_cfg,
     )
+    _patch_klm_fused_lm_head(trainer.model, torch_mod)
     resume_ckpt = _latest_checkpoint(out_dir) if resume else None
     trainer.train(resume_from_checkpoint=resume_ckpt)
     trainer.save_model(str(out_dir))
@@ -289,7 +434,12 @@ def train_grpo(
     ]
     train_ds = datasets_mod.Dataset.from_list(rows)
 
-    tokenizer = transformers_mod.AutoTokenizer.from_pretrained(cfg.model_id)
+    tokenizer = transformers_mod.AutoTokenizer.from_pretrained(
+        cfg.sft_adapter_dir
+        if (cfg.sft_adapter_dir and Path(cfg.sft_adapter_dir).exists())
+        else cfg.model_id,
+        trust_remote_code=True,
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
@@ -297,13 +447,28 @@ def train_grpo(
     use_bf16 = cfg.bf16 and _supports_native_bf16(torch_mod)
     use_fp16 = not use_bf16 and torch_mod.cuda.is_available()
     dtype = torch_mod.bfloat16 if use_bf16 else torch_mod.float32
-    base_model = transformers_mod.AutoModelForCausalLM.from_pretrained(cfg.model_id, dtype=dtype)
 
-    if cfg.sft_adapter_dir is not None and Path(cfg.sft_adapter_dir).exists():
-        sft_model = peft_mod.PeftModel.from_pretrained(base_model, cfg.sft_adapter_dir)
-        model = sft_model.merge_and_unload()
+    sft_dir = Path(cfg.sft_adapter_dir) if cfg.sft_adapter_dir is not None else None
+    is_adapter = sft_dir is not None and (sft_dir / "adapter_config.json").exists()
+    if is_adapter and sft_dir is not None:
+        base_model = transformers_mod.AutoModelForCausalLM.from_pretrained(
+            cfg.model_id,
+            dtype=dtype,
+            trust_remote_code=True,
+        )
+        model = peft_mod.PeftModel.from_pretrained(base_model, str(sft_dir)).merge_and_unload()
+    elif sft_dir is not None and sft_dir.exists():
+        model = transformers_mod.AutoModelForCausalLM.from_pretrained(
+            str(sft_dir),
+            dtype=dtype,
+            trust_remote_code=True,
+        )
     else:
-        model = base_model
+        model = transformers_mod.AutoModelForCausalLM.from_pretrained(
+            cfg.model_id,
+            dtype=dtype,
+            trust_remote_code=True,
+        )
 
     def poker_reward_func(
         completions: list[str],
@@ -356,6 +521,8 @@ def train_grpo(
         beta=cfg.beta,
         bf16=use_bf16,
         fp16=use_fp16,
+        model_init_kwargs={"trust_remote_code": True},
+        gradient_checkpointing=bool(getattr(model, "supports_gradient_checkpointing", False)),
         use_liger_kernel=_can_use_liger(
             requested=cfg.use_liger_kernel,
             torch_mod=torch_mod,
@@ -369,18 +536,25 @@ def train_grpo(
         seed=cfg.seed,
     )
 
+    grpo_peft = (
+        None
+        if cfg.full_finetune
+        else _default_lora_config(peft_mod, cfg.lora_r, cfg.lora_alpha, dropout=0.0)
+    )
     trainer = trl_mod.GRPOTrainer(
         model=model,
         reward_funcs=[poker_reward_func],
         args=grpo_args,
         train_dataset=train_ds,
         processing_class=tokenizer,
-        peft_config=_default_lora_config(peft_mod, cfg.lora_r, cfg.lora_alpha, dropout=0.0),
+        peft_config=grpo_peft,
     )
+    _patch_klm_fused_lm_head(trainer.model, torch_mod)
+    _patch_klm_fused_lm_head(getattr(trainer, "ref_model", None), torch_mod)
     resume_ckpt = _latest_checkpoint(out_dir) if resume else None
     trainer.train(resume_from_checkpoint=resume_ckpt)
 
-    if cfg.sft_adapter_dir is not None and Path(cfg.sft_adapter_dir).exists():
+    if not cfg.full_finetune and sft_dir is not None and sft_dir.exists():
         merged = trainer.model.merge_and_unload()  # type: ignore[union-attr]
         merged.save_pretrained(str(out_dir))
     else:

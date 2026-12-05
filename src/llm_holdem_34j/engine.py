@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from pokerkit import Automation, Card, NoLimitTexasHoldem, State
+
+if TYPE_CHECKING:
+    from llm_holdem_34j.tournament import OpponentStats
 
 ActionKind = Literal["f", "x", "c", "b", "r", "a"]
 
@@ -232,12 +235,28 @@ class HoldemHand:
         self,
         starting_stacks_bb: tuple[float, ...] = (25.0, 25.0, 25.0),
         ante_bb: float = 0.0,
+        rake_pct: float = 0.0,
+        rake_cap_bb: float = 3.0,
+        tournament_tag: str = "",
+        seat_hud: dict[int, OpponentStats] | None = None,
     ) -> None:
         self.player_count = len(starting_stacks_bb)
         self.positions = position_names(self.player_count)
         self.starting_stacks_bb = tuple(round(s, 1) for s in starting_stacks_bb)
+        self.rake_pct = max(0.0, float(rake_pct))
+        self.rake_cap_bb = max(0.0, float(rake_cap_bb))
+        self.tournament_tag = tournament_tag
+        self.seat_hud: dict[int, OpponentStats] = seat_hud or {}
         starting_chips = tuple(max(CHIPS_PER_BB, bb_to_chips(s)) for s in starting_stacks_bb)
         ante_chips = bb_to_chips(ante_bb)
+        cap_chips = bb_to_chips(self.rake_cap_bb)
+
+        def _rake_fn(amount: int, state: State) -> tuple[int, int]:
+            # Standard no-flop-no-drop rake capped at rake_cap_bb
+            if self.rake_pct <= 0.0 or not state.board_cards:
+                return 0, amount
+            raked = min(cap_chips, round(amount * self.rake_pct))
+            return raked, amount - raked
 
         self.state: State = NoLimitTexasHoldem.create_state(
             _AUTOMATIONS,
@@ -247,6 +266,7 @@ class HoldemHand:
             min_bet=CHIPS_PER_BB,
             raw_starting_stacks=starting_chips,
             player_count=self.player_count,
+            rake=_rake_fn,
         )
         self.history: list[_RecordedAction] = []
 
@@ -361,7 +381,21 @@ class HoldemHand:
         )
 
         cards_str = "".join(card_to_str(c) for c in self.hole_cards(hero))
-        header = f"pos:H={hero_pos} stacks:{','.join(stack_parts)} hand:{cards_str}"
+        header_parts = [f"pos:H={hero_pos}", f"stacks:{','.join(stack_parts)}", f"hand:{cards_str}"]
+        if self.rake_pct > 0.0:
+            header_parts.append(
+                f"rake:{round(self.rake_pct * 100):d}%/{format_bb(self.rake_cap_bb)}"
+            )
+        if self.tournament_tag:
+            header_parts.append(self.tournament_tag)
+        opp_tags = [
+            self.seat_hud[idx].to_compact(self.positions[idx])
+            for idx in range(self.player_count)
+            if idx != hero and idx in self.seat_hud and self.seat_hud[idx].hands > 0
+        ]
+        if opp_tags:
+            header_parts.append(f"opp:{','.join(opp_tags)}")
+        header = " ".join(header_parts)
 
         board = self.board_cards
         street_boards: dict[int, str] = {

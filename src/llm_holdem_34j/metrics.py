@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from tqdm import tqdm
 
 from llm_holdem_34j.engine import Action, HoldemHand, parse_action
+from llm_holdem_34j.tournament import SessionHUD
 
 if TYPE_CHECKING:
     from llm_holdem_34j.bots import Bot
@@ -201,11 +202,15 @@ def evaluate_match(
     starting_stack_bb: float = 25.0,
     seed: int = 42,
     *,
+    rake_pct: float = 0.0,
+    rake_cap_bb: float = 3.0,
+    use_hud: bool = True,
     show_progress: bool = True,
 ) -> MatchResult:
-    """Evaluate a hero bot against 1 (HU) or 2 (Spin & Go) opponents.
+    """Evaluate a hero bot against 1-5 opponents (2p to 6-max).
 
-    Rotates seats every hand so positional advantage cancels out, and reports
+    Rotates seats every hand so positional advantage cancels out, tracks
+    rolling per-player opponent HUD statistics across hands, and reports
     BB/100 with a 95% confidence interval.
     """
     player_count = 1 + len(opponents)
@@ -213,6 +218,7 @@ def evaluate_match(
     payoffs: list[float] = []
     hero_decisions = 0
     hero_illegal = 0
+    hud = SessionHUD() if use_hud else None
 
     opp_label = "+".join(o.name for o in opponents)
     pbar = tqdm(range(num_hands), desc=f"{hero.name} vs {opp_label}", disable=not show_progress)
@@ -220,16 +226,37 @@ def evaluate_match(
         hero_seat = hand_idx % player_count
         opp_iter = iter(opponents)
         seats: list[Bot] = [hero if s == hero_seat else next(opp_iter) for s in range(player_count)]
+        seat_ids: list[str] = []
+        opp_counter = 0
+        for s in range(player_count):
+            if s == hero_seat:
+                seat_ids.append("hero")
+            else:
+                seat_ids.append(f"opp_{opp_counter}")
+                opp_counter += 1
+
+        if hud is not None:
+            seat_hud = {s: hud.get(seat_ids[s]) for s in range(player_count)}
+        else:
+            seat_hud = None
 
         # Slight stack variation around starting_stack_bb for realistic coverage
         jitter = rng.uniform(0.8, 1.2)
         stack = round(starting_stack_bb * jitter, 1)
-        hand = HoldemHand(starting_stacks_bb=tuple(stack for _ in range(player_count)))
+        hand = HoldemHand(
+            starting_stacks_bb=tuple(stack for _ in range(player_count)),
+            rake_pct=rake_pct,
+            rake_cap_bb=rake_cap_bb,
+            seat_hud=seat_hud,
+        )
 
         while not hand.is_over:
             actor = hand.actor_index
+            street_idx = hand.street_index
             action = seats[actor].act(hand)
-            _, was_legal = hand.apply(action)
+            applied, was_legal = hand.apply(action)
+            if hud is not None:
+                hud.record(seat_ids[actor], hand_idx, street_idx, applied.kind)
             if actor == hero_seat:
                 hero_decisions += 1
                 if not was_legal:

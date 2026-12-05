@@ -41,12 +41,26 @@ def _load_model_and_tokenizer(
         if base_id is None:
             msg = f"Adapter config at {model_id_or_path} has no base_model_name_or_path."
             raise ValueError(msg)
-        tokenizer = transformers.AutoTokenizer.from_pretrained(model_id_or_path)
-        base = transformers.AutoModelForCausalLM.from_pretrained(base_id, dtype=dtype)
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            model_id_or_path,
+            trust_remote_code=True,
+        )
+        base = transformers.AutoModelForCausalLM.from_pretrained(
+            base_id,
+            dtype=dtype,
+            trust_remote_code=True,
+        )
         model = peft.PeftModel.from_pretrained(base, model_id_or_path).merge_and_unload()
     else:
-        tokenizer = transformers.AutoTokenizer.from_pretrained(adapter_path or model_id_or_path)
-        base = transformers.AutoModelForCausalLM.from_pretrained(model_id_or_path, dtype=dtype)
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            adapter_path or model_id_or_path,
+            trust_remote_code=True,
+        )
+        base = transformers.AutoModelForCausalLM.from_pretrained(
+            model_id_or_path,
+            dtype=dtype,
+            trust_remote_code=True,
+        )
         if adapter_path is not None:
             model = peft.PeftModel.from_pretrained(base, adapter_path).merge_and_unload()
         else:
