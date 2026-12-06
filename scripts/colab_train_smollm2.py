@@ -41,15 +41,32 @@ def _log(msg: str, log_path: Path) -> None:
         fh.write(line + "\n")
 
 
-def _colab_exec(code: str, *, timeout: float = 0.0) -> subprocess.CompletedProcess[str]:
+def _colab_exec(
+    code: str,
+    *,
+    timeout: float = 0.0,
+    wall_timeout: float = 900.0,
+) -> subprocess.CompletedProcess[str]:
     cmd = ["colab", "exec", "-s", SESSION, "--timeout", str(timeout)]
-    return subprocess.run(  # noqa: S603
-        cmd,
-        input=code,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    for attempt in range(2):
+        try:
+            return subprocess.run(  # noqa: S603
+                cmd,
+                input=code,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=wall_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            if attempt == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    returncode=124,
+                    stdout="",
+                    stderr=f"colab exec timed out after {wall_timeout}s",
+                )
+    return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="unreachable")
 
 
 def _check_existing_gpu(log_path: Path) -> str | None:
@@ -208,7 +225,8 @@ print("ALL_STAGES_DONE:", done)
         # Tiny meaningless keepalive snippet to reset Colab idle timer
         ka = _colab_exec(
             f"import time; print('keepalive', {chunk_idx}, 1 + 1, round(time.time()))",
-            timeout=60.0,
+            timeout=30.0,
+            wall_timeout=60.0,
         )
         _log(f"Keepalive snippet: {ka.stdout.strip()}", log_path)
 

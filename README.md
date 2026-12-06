@@ -87,26 +87,36 @@ llm-holdem-34j eval-slumbot runs/sft --num-hands 100
 llm-holdem-34j serve --opponent runs/sft --players 6 --starting-stack-bb 100 --rake-pct 0.05
 ```
 
-## Benchmark Results (`MinimaLabs/KLM-1.6-Chat` 99M, Full BF16 FT on RTX 4070 SUPER 12 GB)
+## Benchmark Results: Round 2 (`SmolLM2-360M-Instruct` 362M, Colab L4) vs Round 1 (`KLM-1.6-Chat` 99M)
 
-Trained all 99M parameters of `MinimaLabs/KLM-1.6-Chat` in BF16 on a mixed corpus of `120k RZ412/PokerBench` (real 6-max 100 BB CFR/GTO solver decisions) + `45k` 2–6p Cash/Rake/HUD/Tournament decisions (`200` optimizer steps × batch 24, ~33 min):
+Trained all 362M parameters of `HuggingFaceTB/SmolLM2-360M-Instruct` in full BF16 with Liger-Kernel on a Google Colab **NVIDIA L4 (23 GB)** across **3 stages**:
+1. **Stage 1 SFT**: Full 165k mixed corpus (`120k RZ412/PokerBench` 6-max CFR/GTO + `45k` 2–6p Cash/Rake/HUD/Tournament, 1.0 epoch).
+2. **Stage 2 On-Policy DAgger**: `10k` on-policy decisions + `15k` PokerBench GTO (1.0 epoch) to eliminate distribution shift and illegal moves.
+3. **Stage 3 Verifiable-Reward GRPO**: `250` online RL steps (`beta=0.10`) on high-EV-spread 2–6p/Rake/HUD/Tournament spots.
 
-### Offline Benchmarks
+### Offline Benchmarks (Held-Out Exact / F1 / MAPE / Raw Illegal Rate)
 
-| Test Split | Examples | Exact Acc | Macro F1 | MAPE | Illegal Rate |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `RZ412/PokerBench` 6-max GTO (held-out) | 1,500 | **49.2%** | 39.6% | 14.4% | 3.5% |
-| 2–6p Cash / Rake / HUD / Tournament | 1,000 | **61.9%** | 33.9% | 0.0% | 3.3% |
+| Model | `RZ412/PokerBench` 6-max GTO (1,500) | 2–6p Cash / Rake / HUD / Tourn (1,000) |
+| --- | --- | --- |
+| Round 1 `KLM-1.6-Chat` (99M, 4.8k ex) | 49.2% Exact / 39.6% F1 / 14.4% MAPE / 3.5% Illegal | 61.9% Exact / 33.9% F1 / 3.3% Illegal |
+| Round 2 `SmolLM2-360M` Stage 1 SFT (165k) | 70.5% Exact / 64.4% F1 / 5.5% MAPE / 2.6% Illegal | 84.1% Exact / 72.9% F1 / **0.1% Illegal** |
+| Round 2 `SmolLM2-360M` Stage 2 DAgger | **70.8% Exact / 65.2% F1 / 4.1% MAPE** / 2.3% Illegal | 84.2% Exact / 73.0% F1 / **0.1% Illegal** |
+| Round 2 `SmolLM2-360M` Stage 3 GRPO | 70.7% Exact / 64.8% F1 / 4.8% MAPE / **2.3% Illegal** | **84.6% Exact / 85.0% Tol / 73.6% F1 / 0.1% Illegal** |
 
-### Live Gameplay (Slumbot 200 BB HU + PokerKit 2p & 6-Max with Rolling HUD)
+### Scientific Live Gameplay (Duplicate-Deal 95% CIs, Two-Sided z-Test p-Values & Raw Illegal Rates)
 
-| Matchup | Format | Result (BB/100) | Illegal Rate |
-| --- | --- | ---: | ---: |
-| **Live Slumbot API** (`slumbot.com`, 50 hands) | 2p 200 BB HU (capped-shove) | **-11.0 ± 172.9** | — |
-| vs `allin_maniac` (20 hands, rolling HUD) | 2p 100 BB HU | **+961.5** | 4.55% |
-| vs `random` (30 hands, rolling HUD) | 2p 100 BB HU | **+461.3** | 1.10% |
-| vs `calling_station` (30 hands, rolling HUD) | 2p 100 BB HU | -31.7 | 18.75% |
-| 6-Max Full Ring (`allin_maniac+nit+calling_station+lag+random`, 5% rake) | 6p 100 BB | -908.5 (20h) | **0.00%** |
+All Heads-Up PokerKit matches use **duplicate dealing** (paired deals with seats swapped on identical decks to cut card-luck variance) and rolling per-seat `SessionHUD` stats. Slumbot matches use polite sequential `0.4s`-throttled requests (`slumbot.com` 200 BB HU, capped-shove); `n.s.` denotes `p >= 0.05` (not statistically distinguishable from 0 BB/100 at that sample size).
+
+| Matchup (100 BB unless noted) | Round 1 `KLM-1.6` (99M) | Round 2 `SmolLM2-360M` (`stage3_grpo`) |
+| --- | --- | --- |
+| vs `random` (HU dup) | -222.6 ± 660.7 [n.s. p=0.51] (200h, 2.74% ill.) | **+703.1 ± 414.0 [p<0.001]** (400h, **0.00% ill.**) |
+| vs `calling_station` (HU dup) | -22.5 ± 14.2 [p=0.002] (200h, 18.62% ill.) | **+762.2 ± 357.3 [p<0.001]** (400h, **0.00% ill.**) |
+| vs `lag` (HU dup) | -195.6 ± 96.4 [p<0.001] (200h, 8.83% ill.) | **+571.3 ± 323.2 [p<0.001]** (400h, **0.00% ill.**) |
+| vs `allin_maniac` (HU dup, HUD) | +56.7 ± 975.2 [n.s. p=0.91] (200h, 2.82% ill.) | +409.7 ± 436.9 [n.s. p=0.07] (400h, 0.47% ill.) |
+| vs `nit` (HU dup) | -1.2 ± 2.1 [n.s. p=0.25] (200h, 2.68% ill.) | -29.8 ± 133.6 [n.s. p=0.66] (400h, **0.00% ill.**) |
+| vs `equity_gto` (HU dup) | -490.9 ± 697.9 [n.s. p=0.17] (100h, 6.87% ill.) | -585.0 ± 367.7 [p=0.002] (200h, **0.00% ill.**) |
+| 6-Max Full Ring (5% rake, HUD) | +348.9 ± 1588.8 [n.s. p=0.67] (200h, 0.00% ill.) | +450.6 ± 700.3 [n.s. p=0.21] (400h, **0.00% ill.**) |
+| **Live Slumbot API** (200 BB HU, 0.4s delay) | -52.5 ± 118.8 [n.s. p=0.39] (100h) | -26.4 ± 213.8 [n.s. p=0.81] (200h) |
 
 ## Benchmark Results (RTX 4070 SUPER 12 GB, < 10 min total)
 
