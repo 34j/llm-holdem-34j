@@ -446,7 +446,10 @@ class GameSession:
         hex_slots = HEX_SEAT_SLOTS[self.player_count]
         dealer_slot = hex_slots[self.button_occ]
 
-        is_showdown = is_over and sum(1 for active in st.statuses if active) >= 2
+        # PokerKit sets st.statuses[loser]=False when killing losing hands at showdown,
+        # so track non-folded seats from hand.history to reveal both winners and losers.
+        folded_pks = {rec.player_idx for rec in hand.history if rec.action.kind == "f"}
+        is_showdown = is_over and (hand.player_count - len(folded_pks) >= 2)
         players: list[dict[str, Any]] = []
         slot_map: dict[int, dict[str, Any]] = {}
         for occ in range(self.player_count):
@@ -454,7 +457,7 @@ class GameSession:
             table_slot = hex_slots[occ]
             is_hero = occ == 0
             # Reveal hero, cheat mode (all hands), or every showdown contender (winner & loser)
-            show_cards = is_hero or self.show_all_hands or (is_showdown and bool(st.statuses[pk]))
+            show_cards = is_hero or self.show_all_hands or (is_showdown and pk not in folded_pks)
             cards = [card_to_str(c) for c in hand.hole_cards(pk)] if show_cards else ["??", "??"]
             hud_obj = self._hud.get(self._player_id(occ))
             p_dict: dict[str, Any] = {
