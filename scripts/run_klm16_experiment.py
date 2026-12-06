@@ -1,4 +1,3 @@
-# ruff: noqa: INP001
 """Full 2-6p No-Limitation KLM-1.6-Chat (99M) Poker Experiment (1.5h RTX 4070 SUPER budget).
 
 Combines:

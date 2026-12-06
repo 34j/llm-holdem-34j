@@ -63,6 +63,7 @@ lint.ignore = [
   "DOC501",
   "S311",
 ]
+lint.per-file-ignores."src/llm_holdem_34j/web.py" = [ "E501" ]
 
 [tool.codespell]
 ignore-words-list = "mape"

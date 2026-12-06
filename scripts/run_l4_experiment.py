@@ -1,4 +1,3 @@
-# ruff: noqa: INP001
 """Resumable 10+ hour Qwen/Qwen3.5-0.8B Texas Hold'em experiment for Google Colab L4.
 
 Features:
