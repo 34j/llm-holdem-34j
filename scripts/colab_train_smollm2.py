@@ -17,7 +17,7 @@ from __future__ import annotations
 import datetime
 import os
 import random
-import subprocess
+import subprocess  # noqa: S404
 import sys
 import tarfile
 import time
@@ -195,8 +195,15 @@ print("ALL_STAGES_DONE:", done)
     _log("Packing final checkpoints on Colab...", log_path)
     pack_code = """
 import os, tarfile
+targets = (
+    "summary.json",
+    "experiment.log",
+    "runs/stage1_sft",
+    "runs/stage2_dagger",
+    "runs/stage3_grpo",
+)
 with tarfile.open("/content/smollm2_results.tar.gz", "w:gz") as tf:
-    for rel in ("summary.json", "experiment.log", "runs/stage1_sft", "runs/stage2_dagger", "runs/stage3_grpo"):
+    for rel in targets:
         p = os.path.join("/content/work", rel)
         if os.path.exists(p):
             # Exclude intermediate checkpoint-* subdirs to keep download compact
