@@ -79,6 +79,31 @@ def test_fixed_seats_moving_dealer_empty_slots_and_persistent_cash() -> None:
     assert sess._cash_stacks_bb[0] == pytest.approx(50.0 + payoff1, abs=0.2)
 
 
+def test_showdown_reveals_loser_hand_and_cheat_toggle() -> None:
+    """Showdown reveals both winner and loser hole cards; cheat toggle reveals live hands."""
+    sess = GameSession(opponent_spec="calling_station", player_count=2, seed=9)
+    st = sess.state_dict()
+    opp = next(p for p in st["players"] if not p["is_hero"])
+    assert opp["cards"] == ["??", "??"]
+
+    # Toggling cheat reveals opponent cards immediately without dealing a new hand
+    hand_num_before = st["hand_number"]
+    st_cheat = sess.configure(show_all_hands=True)
+    assert st_cheat["hand_number"] == hand_num_before
+    opp_cheat = next(p for p in st_cheat["players"] if not p["is_hero"])
+    assert len(opp_cheat["cards"]) == 2
+    assert "??" not in opp_cheat["cards"]
+
+    # Turn cheat off and check/call down to showdown: both winner and loser cards are revealed
+    st = sess.configure(show_all_hands=False)
+    while not st["is_over"]:
+        act = "c" if st["legal"]["can_call"] else "x"
+        st = sess.submit_action(act)
+    for player in st["players"]:
+        assert len(player["cards"]) == 2
+        assert "??" not in player["cards"]
+
+
 def test_web_http_endpoints() -> None:
     """HTTP server serves HTML, PWA manifest, and JSON game endpoints."""
     sess = GameSession(opponent_spec="random", player_count=2, seed=2)

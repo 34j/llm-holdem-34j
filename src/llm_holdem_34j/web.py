@@ -131,6 +131,7 @@ class GameSession:
     rake_cap_bb: float = 3.0
     tournament_id: str = "none"
     pace: float = 1.0
+    show_all_hands: bool = False
     seed: int = 42
     _bot_cache: dict[str, Bot] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -197,41 +198,54 @@ class GameSession:
         rake_pct: float | None = None,
         tournament_id: str | None = None,
         pace: float | None = None,
+        show_all_hands: bool | None = None,
         reset_stats: bool = False,
     ) -> dict[str, Any]:
-        """Update table settings (2-6p, rake, tournament structure/pace) and deal a fresh hand."""
+        """Update table settings (2-6p, rake, tournament, cheat reveal) and refresh state."""
         with self._lock:
+            need_new_hand = False
             need_stack_reset = reset_stats
-            if opponent is not None and opponent.strip():
+            if opponent is not None and opponent.strip() and opponent.strip() != self.opponent_spec:
                 self.opponent_spec = opponent.strip()
                 self._get_bot(self.opponent_spec)
+                need_new_hand = True
             if player_count is not None and 2 <= player_count <= 6:
                 if player_count != self.player_count:
                     need_stack_reset = True
+                    need_new_hand = True
                 self.player_count = player_count
             if starting_stack_bb is not None and starting_stack_bb >= 4.0:
                 new_stack = round(float(starting_stack_bb), 1)
                 if abs(new_stack - self.starting_stack_bb) > 1e-6:
                     need_stack_reset = True
+                    need_new_hand = True
                 self.starting_stack_bb = new_stack
             if rake_pct is not None and 0.0 <= rake_pct <= 0.2:
+                if abs(float(rake_pct) - self.rake_pct) > 1e-9:
+                    need_new_hand = True
                 self.rake_pct = float(rake_pct)
             if pace is not None and pace in {0.5, 1.0, 2.0}:
                 self.pace = float(pace)
             if tournament_id is not None and tournament_id != self.tournament_id:
                 self.tournament_id = tournament_id
                 need_stack_reset = True
+                need_new_hand = True
             elif self._tourn_clock is not None:
                 self._tourn_clock.pace = self.pace
+            if show_all_hands is not None:
+                self.show_all_hands = bool(show_all_hands)
 
             if reset_stats:
                 self.hand_number = 0
                 self.total_bb = 0.0
                 self._hud = SessionHUD()
+                need_new_hand = True
             if need_stack_reset or len(self._cash_stacks_bb) != self.player_count:
                 self._reset_stacks()
+                need_new_hand = True
 
-            self._start_new_hand_unlocked()
+            if need_new_hand or self.hand is None:
+                self._start_new_hand_unlocked()
             return self._snapshot_unlocked()
 
     def new_hand(self) -> dict[str, Any]:
@@ -432,13 +446,15 @@ class GameSession:
         hex_slots = HEX_SEAT_SLOTS[self.player_count]
         dealer_slot = hex_slots[self.button_occ]
 
+        is_showdown = is_over and sum(1 for active in st.statuses if active) >= 2
         players: list[dict[str, Any]] = []
         slot_map: dict[int, dict[str, Any]] = {}
         for occ in range(self.player_count):
             pk = self._occ_to_pk[occ]
             table_slot = hex_slots[occ]
             is_hero = occ == 0
-            show_cards = is_hero or is_over
+            # Reveal hero, cheat mode (all hands), or every showdown contender (winner & loser)
+            show_cards = is_hero or self.show_all_hands or (is_showdown and bool(st.statuses[pk]))
             cards = [card_to_str(c) for c in hand.hole_cards(pk)] if show_cards else ["??", "??"]
             hud_obj = self._hud.get(self._player_id(occ))
             p_dict: dict[str, Any] = {
@@ -519,6 +535,7 @@ class GameSession:
             "tournament_id": self.tournament_id,
             "tournament": tourn_info,
             "pace": self.pace,
+            "show_all_hands": self.show_all_hands,
             "dealer_slot": dealer_slot,
             "opponent": self.opponent_spec,
             "available_opponents": self.available_opponents(),
@@ -887,6 +904,10 @@ INDEX_HTML = """<!doctype html>
         <option value="2">2.0x Slow</option>
       </select>
     </label>
+    <label style="grid-column: span 3; flex-direction: row; align-items: center; justify-content: space-between; padding-top: 2px;">
+      <span>Show All Hands (Cheat)</span>
+      <input id="cheatChk" type="checkbox" style="width: 18px; height: 18px; accent-color: var(--gold);">
+    </label>
   </div>
 
   <div class="poker-stage" id="pokerStage">
@@ -1081,6 +1102,7 @@ function renderStatic(st, hideFinal=false) {
   document.getElementById("tournSel").value = st.tournament_id || "none";
   document.getElementById("rakeSel").value = String(st.rake_pct || 0);
   document.getElementById("paceSel").value = String(st.pace || 1);
+  document.getElementById("cheatChk").checked = Boolean(st.show_all_hands);
 
   document.getElementById("streetLbl").textContent = (st.street || "pre").toUpperCase();
   document.getElementById("potPill").textContent = `Pot: ${st.pot_bb.toFixed(1)} BB` + (st.rake_pct > 0 && !st.tournament ? ` (${Math.round(st.rake_pct*100)}% rake)` : "");
@@ -1212,11 +1234,12 @@ async function applyConfig() {
     tournament_id: document.getElementById("tournSel").value,
     rake_pct: Number(document.getElementById("rakeSel").value),
     pace: Number(document.getElementById("paceSel").value),
+    show_all_hands: document.getElementById("cheatChk").checked,
   });
   await renderAnimated(st);
 }
 
-for (const id of ["oppSel", "playersSel", "stackInp", "tournSel", "rakeSel", "paceSel"]) {
+for (const id of ["oppSel", "playersSel", "stackInp", "tournSel", "rakeSel", "paceSel", "cheatChk"]) {
   document.getElementById(id).addEventListener("change", applyConfig);
 }
 
@@ -1298,6 +1321,9 @@ def make_handler(session: GameSession) -> type[BaseHTTPRequestHandler]:
                             str(body["tournament_id"]) if "tournament_id" in body else None
                         ),
                         pace=float(body["pace"]) if "pace" in body else None,
+                        show_all_hands=(
+                            bool(body["show_all_hands"]) if "show_all_hands" in body else None
+                        ),
                         reset_stats=bool(body.get("reset_stats", False)),
                     )
                 )

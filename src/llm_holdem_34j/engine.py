@@ -277,6 +277,10 @@ class HoldemHand:
         finally:
             if prev_rng is not None:
                 random.setstate(prev_rng)
+        # Preserve dealt hole cards before PokerKit mucks losing hands at showdown
+        self._dealt_hole_cards: tuple[tuple[Card, ...], ...] = tuple(
+            tuple(cards) for cards in self.state.hole_cards
+        )
         self.history: list[_RecordedAction] = []
 
     @property
@@ -305,8 +309,9 @@ class HoldemHand:
         return [card for group in self.state.board_cards for card in group]
 
     def hole_cards(self, player_idx: int) -> list[Card]:
-        """Return hole cards for the given player."""
-        return list(self.state.hole_cards[player_idx])
+        """Return dealt hole cards for the given player (preserved even after showdown muck)."""
+        live = self.state.hole_cards[player_idx]
+        return list(live) if live else list(self._dealt_hole_cards[player_idx])
 
     def legal_info(self) -> LegalActionInfo:
         """Return structured legal-action details for the current actor."""
