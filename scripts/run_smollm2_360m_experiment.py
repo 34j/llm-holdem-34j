@@ -91,7 +91,9 @@ def main() -> None:
     sft_dir = runs_dir / "stage1_sft"
     sft_done = sft_dir / ".DONE"
     if not sft_done.exists():
-        _log("Stage 1: Full BF16 SFT of SmolLM2-360M-Instruct (165k x 2 epochs = 330k)...", log_path)
+        _log(
+            "Stage 1: Full BF16 SFT of SmolLM2-360M-Instruct (165k x 2 epochs = 330k)...", log_path
+        )
         train_sft(
             train_path=sft_path,
             eval_path=test_pb_path,

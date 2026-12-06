@@ -301,7 +301,7 @@ def _make_wall_clock_callback(
     start_ts = time.monotonic()
 
     class _WallClockStopCallback(transformers_mod.TrainerCallback):
-        def on_step_end(self, args: Any, state: Any, control: Any, **_kwargs: Any) -> Any:
+        def on_step_end(self, _args: Any, _state: Any, control: Any, **_kwargs: Any) -> Any:
             if time.monotonic() - start_ts >= max_wall_time_sec:
                 control.should_save = True
                 control.should_training_stop = True
