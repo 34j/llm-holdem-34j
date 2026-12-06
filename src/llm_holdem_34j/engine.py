@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
@@ -239,6 +240,7 @@ class HoldemHand:
         rake_cap_bb: float = 3.0,
         tournament_tag: str = "",
         seat_hud: dict[int, OpponentStats] | None = None,
+        deck_seed: int | None = None,
     ) -> None:
         self.player_count = len(starting_stacks_bb)
         self.positions = position_names(self.player_count)
@@ -258,16 +260,23 @@ class HoldemHand:
             raked = min(cap_chips, round(amount * self.rake_pct))
             return raked, amount - raked
 
-        self.state: State = NoLimitTexasHoldem.create_state(
-            _AUTOMATIONS,
-            ante_trimming_status=True,
-            raw_antes=ante_chips,
-            raw_blinds_or_straddles=(CHIPS_PER_BB // 2, CHIPS_PER_BB),
-            min_bet=CHIPS_PER_BB,
-            raw_starting_stacks=starting_chips,
-            player_count=self.player_count,
-            rake=_rake_fn,
-        )
+        prev_rng = random.getstate() if deck_seed is not None else None
+        if deck_seed is not None:
+            random.seed(deck_seed)
+        try:
+            self.state: State = NoLimitTexasHoldem.create_state(
+                _AUTOMATIONS,
+                ante_trimming_status=True,
+                raw_antes=ante_chips,
+                raw_blinds_or_straddles=(CHIPS_PER_BB // 2, CHIPS_PER_BB),
+                min_bet=CHIPS_PER_BB,
+                raw_starting_stacks=starting_chips,
+                player_count=self.player_count,
+                rake=_rake_fn,
+            )
+        finally:
+            if prev_rng is not None:
+                random.setstate(prev_rng)
         self.history: list[_RecordedAction] = []
 
     @property

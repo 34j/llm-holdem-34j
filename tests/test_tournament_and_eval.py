@@ -188,12 +188,10 @@ def test_slumbot_conversion_helpers() -> None:
     assert last_bet == 200
 
     assert (
-        action_to_slumbot(Action("f"), pot_chips=300, to_call_chips=100, last_bet_chips=200)
-        == "f"
+        action_to_slumbot(Action("f"), pot_chips=300, to_call_chips=100, last_bet_chips=200) == "f"
     )
     assert (
-        action_to_slumbot(Action("c"), pot_chips=300, to_call_chips=100, last_bet_chips=200)
-        == "c"
+        action_to_slumbot(Action("c"), pot_chips=300, to_call_chips=100, last_bet_chips=200) == "c"
     )
     capped = action_to_slumbot(
         Action("a"),
@@ -204,3 +202,27 @@ def test_slumbot_conversion_helpers() -> None:
     )
     assert capped.startswith("b")
     assert int(capped[1:]) < 20_000
+
+
+def test_duplicate_deal_and_p_value() -> None:
+    """Duplicate deals produce identical hole cards across paired seats and valid p-values."""
+    from llm_holdem_34j.bots import CallingStationBot, RandomBot
+    from llm_holdem_34j.metrics import evaluate_match
+
+    h1 = HoldemHand(starting_stacks_bb=(50.0, 50.0), deck_seed=777)
+    h2 = HoldemHand(starting_stacks_bb=(50.0, 50.0), deck_seed=777)
+    assert h1.hole_cards(0) == h2.hole_cards(0)
+    assert h1.hole_cards(1) == h2.hole_cards(1)
+
+    res = evaluate_match(
+        hero=CallingStationBot(seed=1),
+        opponents=[RandomBot(seed=2)],
+        num_hands=20,
+        starting_stack_bb=50.0,
+        duplicate=True,
+        show_progress=False,
+    )
+    assert res.duplicate is True
+    assert res.num_hands == 20
+    assert 0.0 <= res.p_value <= 1.0
+    assert "dup" in res.format_summary()

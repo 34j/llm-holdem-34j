@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tqdm import tqdm
@@ -26,24 +28,37 @@ _SLUM_ACT_RE = re.compile(r"(b\d+|c|k|f)")
 
 @dataclass(frozen=True, slots=True)
 class SlumbotResult:
-    """Summary of a live match against Slumbot."""
+    """Summary of a live match against Slumbot with 95% CI and two-sided p-value."""
 
     hero_name: str
     num_hands: int
     bb_per_100: float
     ci95_bb_per_100: float
     deep_stack_cap: bool
+    p_value: float = 1.0
 
     def format_summary(self) -> str:
         """Render a concise Slumbot match summary."""
         mode = "capped-shove" if self.deep_stack_cap else "raw"
+        sig = (
+            "p<0.001"
+            if self.p_value < 0.001
+            else (f"p={self.p_value:.3f}" if self.p_value < 0.05 else f"n.s. p={self.p_value:.2f}")
+        )
         return (
             f"{self.hero_name} vs Slumbot ({self.num_hands} hands, 200BB HU, {mode}): "
-            f"{self.bb_per_100:+.1f} ± {self.ci95_bb_per_100:.1f} BB/100"
+            f"{self.bb_per_100:+.1f} ± {self.ci95_bb_per_100:.1f} BB/100 [{sig}]"
         )
 
 
-def _post_slumbot(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _post_slumbot(
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    delay_sec: float = 0.0,
+) -> dict[str, Any]:
+    if delay_sec > 0.0:
+        time.sleep(delay_sec)
     req = urllib.request.Request(  # noqa: S310
         f"{SLUMBOT_HOST}{endpoint}",
         data=json.dumps(payload).encode("utf-8"),
@@ -171,17 +186,36 @@ def evaluate_slumbot(
     num_hands: int = 100,
     *,
     deep_stack_cap: bool = True,
+    request_delay_sec: float = 0.4,
+    checkpoint_path: str | Path | None = None,
     show_progress: bool = True,
 ) -> SlumbotResult:
-    """Play ``num_hands`` live Heads-Up 200 BB hands against the Slumbot HTTP API."""
+    """Play ``num_hands`` polite sequential 200 BB HU hands against Slumbot.
+
+    Uses ``request_delay_sec`` between HTTP calls to respect Slumbot's free public
+    research server, and optionally checkpoints per-hand payoffs to JSONL for resume.
+    """
     from llm_holdem_34j.llm_bot import LLMBot
 
     token: str | None = None
     payoffs_bb: list[float] = []
-    pbar = tqdm(range(num_hands), desc=f"{hero.name} vs Slumbot", disable=not show_progress)
+    ckpt = Path(checkpoint_path) if checkpoint_path is not None else None
+    if ckpt is not None and ckpt.exists():
+        payoffs_bb.extend(
+            float(json.loads(line)["payoff_bb"])
+            for line in ckpt.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+
+    remaining = max(0, num_hands - len(payoffs_bb))
+    pbar = tqdm(range(remaining), desc=f"{hero.name} vs Slumbot", disable=not show_progress)
 
     for _ in pbar:
-        resp = _post_slumbot("/api/new_hand", {"token": token} if token else {})
+        resp = _post_slumbot(
+            "/api/new_hand",
+            {"token": token} if token else {},
+            delay_sec=request_delay_sec,
+        )
         token = resp.get("token", token)
         while "winnings" not in resp:
             action_str = str(resp.get("action", ""))
@@ -208,10 +242,19 @@ def evaluate_slumbot(
                 last_bet_chips=last_bet_c,
                 deep_stack_cap=deep_stack_cap,
             )
-            resp = _post_slumbot("/api/act", {"token": token, "incr": slum_act})
+            resp = _post_slumbot(
+                "/api/act",
+                {"token": token, "incr": slum_act},
+                delay_sec=request_delay_sec,
+            )
             token = resp.get("token", token)
 
-        payoffs_bb.append(float(resp["winnings"]) / SLUMBOT_BB_CHIPS)
+        payoff = float(resp["winnings"]) / SLUMBOT_BB_CHIPS
+        payoffs_bb.append(payoff)
+        if ckpt is not None:
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            with ckpt.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"payoff_bb": payoff}) + "\n")
 
     mean_bb = sum(payoffs_bb) / len(payoffs_bb) if payoffs_bb else 0.0
     if len(payoffs_bb) > 1:
@@ -219,10 +262,12 @@ def evaluate_slumbot(
         se = math.sqrt(var / len(payoffs_bb))
     else:
         se = 0.0
+    p_val = float(math.erfc(abs(mean_bb / se) / math.sqrt(2.0))) if se > 1e-12 else 1.0
     return SlumbotResult(
         hero_name=hero.name,
         num_hands=len(payoffs_bb),
         bb_per_100=mean_bb * 100.0,
         ci95_bb_per_100=1.96 * se * 100.0,
         deep_stack_cap=deep_stack_cap,
+        p_value=p_val,
     )

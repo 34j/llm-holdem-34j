@@ -37,6 +37,7 @@ class SFTTrainConfig:
     logging_steps: int = 25
     save_steps: int = 500
     max_steps: int = -1
+    max_wall_time_sec: float | None = None
 
 
 @dataclass(slots=True)
@@ -62,6 +63,7 @@ class GRPOTrainConfig:
     logging_steps: int = 10
     save_steps: int = 100
     max_steps: int = -1
+    max_wall_time_sec: float | None = None
 
 
 def score_poker_completion(
@@ -287,6 +289,27 @@ def _patch_klm_fused_lm_head(model: Any, torch_mod: Any) -> None:
     model.forward = types.MethodType(_klm_fused_forward, model)
 
 
+def _make_wall_clock_callback(
+    transformers_mod: Any,
+    max_wall_time_sec: float | None,
+) -> list[Any]:
+    """Return a TrainerCallback that saves and stops cleanly after ``max_wall_time_sec``."""
+    if max_wall_time_sec is None or max_wall_time_sec <= 0:
+        return []
+    import time
+
+    start_ts = time.monotonic()
+
+    class _WallClockStopCallback(transformers_mod.TrainerCallback):
+        def on_step_end(self, args: Any, state: Any, control: Any, **_kwargs: Any) -> Any:
+            if time.monotonic() - start_ts >= max_wall_time_sec:
+                control.should_save = True
+                control.should_training_stop = True
+            return control
+
+    return [_WallClockStopCallback()]
+
+
 def _supports_native_bf16(torch_mod: Any) -> bool:
     return bool(
         torch_mod.cuda.is_available() and torch_mod.cuda.get_device_capability()[0] >= 8,
@@ -400,6 +423,7 @@ def train_sft(
         eval_dataset=eval_ds,
         processing_class=tokenizer,
         peft_config=peft_cfg,
+        callbacks=_make_wall_clock_callback(transformers_mod, cfg.max_wall_time_sec),
     )
     _patch_klm_fused_lm_head(trainer.model, torch_mod)
     resume_ckpt = _latest_checkpoint(out_dir) if resume else None
@@ -548,6 +572,7 @@ def train_grpo(
         train_dataset=train_ds,
         processing_class=tokenizer,
         peft_config=grpo_peft,
+        callbacks=_make_wall_clock_callback(transformers_mod, cfg.max_wall_time_sec),
     )
     _patch_klm_fused_lm_head(trainer.model, torch_mod)
     _patch_klm_fused_lm_head(getattr(trainer, "ref_model", None), torch_mod)

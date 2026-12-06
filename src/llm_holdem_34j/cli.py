@@ -249,8 +249,10 @@ def eval_slumbot_cmd(
     adapter_path: str | None = None,
     *,
     deep_stack_cap: bool = True,
+    request_delay_sec: float = 0.4,
+    checkpoint_path: Path | None = None,
 ) -> None:
-    """Evaluate a model or bot live against Slumbot (200 BB HU GTO benchmark)."""
+    """Evaluate a model or bot politely against Slumbot (200 BB HU GTO benchmark)."""
     bot = (
         _make_bot(model_path)
         if adapter_path is None
@@ -259,7 +261,13 @@ def eval_slumbot_cmd(
             adapter_path=adapter_path,
         )
     )
-    res = evaluate_slumbot(bot, num_hands=num_hands, deep_stack_cap=deep_stack_cap)
+    res = evaluate_slumbot(
+        bot,
+        num_hands=num_hands,
+        deep_stack_cap=deep_stack_cap,
+        request_delay_sec=request_delay_sec,
+        checkpoint_path=checkpoint_path,
+    )
     _echo(res.format_summary())
 
 
@@ -271,8 +279,10 @@ def eval_play_cmd(
     starting_stack_bb: float = 25.0,
     rake_pct: float = 0.0,
     seed: int = 42,
+    *,
+    duplicate: bool = True,
 ) -> None:
-    """Run a live PokerKit match (2p to 6-max, with HUD & optional rake) and report BB/100."""
+    """Run a live PokerKit match (2p to 6-max, HUD, rake, duplicate deals) and report BB/100."""
     hero_bot = _make_bot(hero, seed=seed)
     opp_bots = [_make_bot(o, seed=seed + 100 + i) for i, o in enumerate(opponents)]
     result = evaluate_match(
@@ -281,6 +291,7 @@ def eval_play_cmd(
         num_hands=num_hands,
         starting_stack_bb=starting_stack_bb,
         rake_pct=rake_pct,
+        duplicate=duplicate,
         seed=seed,
     )
     _echo(result.format_summary())

@@ -174,7 +174,7 @@ def compute_offline_metrics(
 
 @dataclass(frozen=True, slots=True)
 class MatchResult:
-    """Head-to-head or 3-handed gameplay evaluation result."""
+    """Head-to-head or multi-player gameplay evaluation result with statistical tests."""
 
     hero_name: str
     opponent_name: str
@@ -184,15 +184,29 @@ class MatchResult:
     ci95_bb_per_100: float
     hero_illegal_rate: float
     hero_decisions: int
+    p_value: float = 1.0
+    duplicate: bool = False
 
     def format_summary(self) -> str:
-        """Render a concise match summary."""
+        """Render a concise match summary with 95% CI and two-sided p-value."""
+        sig = (
+            "p<0.001"
+            if self.p_value < 0.001
+            else (f"p={self.p_value:.3f}" if self.p_value < 0.05 else f"n.s. p={self.p_value:.2f}")
+        )
+        mode = ", dup" if self.duplicate else ""
         return (
             f"{self.hero_name} vs {self.opponent_name} "
-            f"({self.player_count}p, {self.num_hands} hands): "
-            f"{self.bb_per_100:+.1f} ± {self.ci95_bb_per_100:.1f} BB/100 "
+            f"({self.player_count}p, {self.num_hands} hands{mode}): "
+            f"{self.bb_per_100:+.1f} ± {self.ci95_bb_per_100:.1f} BB/100 [{sig}] "
             f"(illegal={self.hero_illegal_rate * 100:.2f}%, decisions={self.hero_decisions})"
         )
+
+
+def _two_sided_p_value(mean: float, se: float) -> float:
+    if se <= 1e-12:
+        return 0.0 if abs(mean) > 1e-12 else 1.0
+    return float(math.erfc(abs(mean / se) / math.sqrt(2.0)))
 
 
 def evaluate_match(
@@ -205,25 +219,34 @@ def evaluate_match(
     rake_pct: float = 0.0,
     rake_cap_bb: float = 3.0,
     use_hud: bool = True,
+    duplicate: bool = False,
     show_progress: bool = True,
 ) -> MatchResult:
     """Evaluate a hero bot against 1-5 opponents (2p to 6-max).
 
     Rotates seats every hand so positional advantage cancels out, tracks
     rolling per-player opponent HUD statistics across hands, and reports
-    BB/100 with a 95% confidence interval.
+    BB/100 with a 95% confidence interval and two-sided p-value.
+
+    When ``duplicate=True`` (2-player Heads-Up), each deck deal is played twice
+    with seats swapped and payoffs are paired ``(payoff_A + payoff_B) / 2``,
+    dramatically reducing card-luck variance.
     """
     player_count = 1 + len(opponents)
+    use_duplicate = duplicate and player_count == 2
     rng = random.Random(seed)
-    payoffs: list[float] = []
+    sample_payoffs: list[float] = []
     hero_decisions = 0
     hero_illegal = 0
     hud = SessionHUD() if use_hud else None
 
-    opp_label = "+".join(o.name for o in opponents)
-    pbar = tqdm(range(num_hands), desc=f"{hero.name} vs {opp_label}", disable=not show_progress)
-    for hand_idx in pbar:
-        hero_seat = hand_idx % player_count
+    def _play_single(
+        hand_id: int,
+        hero_seat: int,
+        stack: float,
+        deck_seed: int | None,
+    ) -> float:
+        nonlocal hero_decisions, hero_illegal
         opp_iter = iter(opponents)
         seats: list[Bot] = [hero if s == hero_seat else next(opp_iter) for s in range(player_count)]
         seat_ids: list[str] = []
@@ -235,19 +258,13 @@ def evaluate_match(
                 seat_ids.append(f"opp_{opp_counter}")
                 opp_counter += 1
 
-        if hud is not None:
-            seat_hud = {s: hud.get(seat_ids[s]) for s in range(player_count)}
-        else:
-            seat_hud = None
-
-        # Slight stack variation around starting_stack_bb for realistic coverage
-        jitter = rng.uniform(0.8, 1.2)
-        stack = round(starting_stack_bb * jitter, 1)
+        seat_hud = {s: hud.get(seat_ids[s]) for s in range(player_count)} if hud else None
         hand = HoldemHand(
             starting_stacks_bb=tuple(stack for _ in range(player_count)),
             rake_pct=rake_pct,
             rake_cap_bb=rake_cap_bb,
             seat_hud=seat_hud,
+            deck_seed=deck_seed,
         )
 
         while not hand.is_over:
@@ -256,28 +273,55 @@ def evaluate_match(
             action = seats[actor].act(hand)
             applied, was_legal = hand.apply(action)
             if hud is not None:
-                hud.record(seat_ids[actor], hand_idx, street_idx, applied.kind)
+                hud.record(seat_ids[actor], hand_id, street_idx, applied.kind)
             if actor == hero_seat:
                 hero_decisions += 1
                 if not was_legal:
                     hero_illegal += 1
 
-        payoffs.append(hand.payoffs_bb()[hero_seat])
+        return hand.payoffs_bb()[hero_seat]
 
-    mean_bb = sum(payoffs) / len(payoffs) if payoffs else 0.0
-    if len(payoffs) > 1:
-        var = sum((x - mean_bb) ** 2 for x in payoffs) / (len(payoffs) - 1)
-        se = math.sqrt(var / len(payoffs))
+    opp_label = "+".join(o.name for o in opponents)
+    if use_duplicate:
+        num_pairs = max(1, num_hands // 2)
+        total_hands_played = num_pairs * 2
+        pbar = tqdm(
+            range(num_pairs),
+            desc=f"{hero.name} vs {opp_label} (dup)",
+            disable=not show_progress,
+        )
+        for pair_idx in pbar:
+            jitter = rng.uniform(0.8, 1.2)
+            stack = round(starting_stack_bb * jitter, 1)
+            d_seed = seed * 1_000_003 + pair_idx
+            p_a = _play_single(pair_idx * 2, 0, stack, d_seed)
+            p_b = _play_single(pair_idx * 2 + 1, 1, stack, d_seed)
+            sample_payoffs.append(0.5 * (p_a + p_b))
+    else:
+        total_hands_played = num_hands
+        pbar = tqdm(range(num_hands), desc=f"{hero.name} vs {opp_label}", disable=not show_progress)
+        for hand_idx in pbar:
+            hero_seat = hand_idx % player_count
+            jitter = rng.uniform(0.8, 1.2)
+            stack = round(starting_stack_bb * jitter, 1)
+            sample_payoffs.append(_play_single(hand_idx, hero_seat, stack, None))
+
+    mean_bb = sum(sample_payoffs) / len(sample_payoffs) if sample_payoffs else 0.0
+    if len(sample_payoffs) > 1:
+        var = sum((x - mean_bb) ** 2 for x in sample_payoffs) / (len(sample_payoffs) - 1)
+        se = math.sqrt(var / len(sample_payoffs))
     else:
         se = 0.0
 
     return MatchResult(
         hero_name=hero.name,
         opponent_name=opp_label,
-        num_hands=num_hands,
+        num_hands=total_hands_played,
         player_count=player_count,
         bb_per_100=mean_bb * 100.0,
         ci95_bb_per_100=1.96 * se * 100.0,
         hero_illegal_rate=(hero_illegal / hero_decisions) if hero_decisions else 0.0,
         hero_decisions=hero_decisions,
+        p_value=_two_sided_p_value(mean_bb, se),
+        duplicate=use_duplicate,
     )

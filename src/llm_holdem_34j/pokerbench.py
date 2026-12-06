@@ -151,9 +151,7 @@ def convert_pokerbench_row(row: dict[str, Any]) -> DecisionRecord | None:
 
     prompt = " | ".join(segments) + " H:"
     comp_kind = completion[0]
-    legal_kinds = (
-        ["a", "c", "f", "r"] if comp_kind in {"f", "c", "r"} else ["a", "b", "x"]
-    )
+    legal_kinds = ["a", "c", "f", "r"] if comp_kind in {"f", "c", "r"} else ["a", "b", "x"]
     if comp_kind not in legal_kinds:
         legal_kinds.append(comp_kind)
 
