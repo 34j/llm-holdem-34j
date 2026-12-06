@@ -36,6 +36,17 @@ from llm_holdem_34j.tournament import (
     TournamentClock,
 )
 
+# Physical 6-seat hexagon layout (clockwise starting from Hero at bottom center = 0):
+# 0: Bottom Center (Hero), 1: Bottom-Left, 2: Top-Left,
+# 3: Top Center, 4: Top-Right, 5: Bottom-Right
+HEX_SEAT_SLOTS: dict[int, tuple[int, ...]] = {
+    2: (0, 3),
+    3: (0, 2, 4),
+    4: (0, 1, 3, 5),
+    5: (0, 1, 2, 4, 5),
+    6: (0, 1, 2, 3, 4, 5),
+}
+
 
 class OpenAICompatBot:
     """Bot backed by an OpenAI-compatible `/v1/completions` server (e.g. llama.cpp on Android)."""
@@ -111,7 +122,7 @@ def _action_callout(act: Action) -> str:
 
 @dataclass
 class GameSession:
-    """Stateful interactive 2-6p Texas Hold'em table with rake, HUD, and tournament modes."""
+    """Stateful interactive 2-6p Texas Hold'em table with fixed seats, moving D, & persistent cash."""
 
     opponent_spec: str = "equity_gto"
     player_count: int = 2
@@ -126,8 +137,12 @@ class GameSession:
     _hud: SessionHUD = field(default_factory=SessionHUD, repr=False)
     _tourn_clock: TournamentClock | None = field(default=None, repr=False)
     _tourn_stacks_chips: list[int] = field(default_factory=list, repr=False)
+    _cash_stacks_bb: list[float] = field(default_factory=list, repr=False)
+    _pk_to_occ: list[int] = field(default_factory=list, repr=False)
+    _occ_to_pk: list[int] = field(default_factory=list, repr=False)
     hand_number: int = 0
     total_bb: float = 0.0
+    button_occ: int = 0
     hero_seat: int = 0
     hand: HoldemHand | None = None
     event_log: list[str] = field(default_factory=list)
@@ -136,12 +151,13 @@ class GameSession:
     last_llm_action: str = ""
 
     def __post_init__(self) -> None:
-        """Initialize opponent bot, optional tournament clock, and deal the first hand."""
+        """Initialize opponent bot, persistent stacks, and deal the first hand."""
         self._get_bot(self.opponent_spec)
-        self._init_tournament()
+        self._reset_stacks()
         self.new_hand()
 
-    def _init_tournament(self) -> None:
+    def _reset_stacks(self) -> None:
+        self._cash_stacks_bb = [round(self.starting_stack_bb, 1) for _ in range(self.player_count)]
         if self.tournament_id in TOURNAMENT_STRUCTURES:
             struct = TOURNAMENT_STRUCTURES[self.tournament_id]
             self._tourn_clock = TournamentClock(structure=struct, pace=self.pace)
@@ -156,6 +172,15 @@ class GameSession:
         if spec not in self._bot_cache:
             self._bot_cache[spec] = build_bot(spec, seed=self.seed)
         return self._bot_cache[spec]
+
+    def _player_id(self, occ_idx: int) -> str:
+        return "hero" if occ_idx == 0 else f"seat_{occ_idx}"
+
+    def _seat_name(self, occ_idx: int) -> str:
+        if occ_idx == 0:
+            return "You"
+        bot_name = self._get_bot(self.opponent_spec).name
+        return f"{bot_name} #{occ_idx}" if self.player_count > 2 else bot_name
 
     def available_opponents(self) -> list[str]:
         """List loaded custom models plus built-in archetypes."""
@@ -176,58 +201,78 @@ class GameSession:
     ) -> dict[str, Any]:
         """Update table settings (2-6p, rake, tournament structure/pace) and deal a fresh hand."""
         with self._lock:
+            need_stack_reset = reset_stats
             if opponent is not None and opponent.strip():
                 self.opponent_spec = opponent.strip()
                 self._get_bot(self.opponent_spec)
             if player_count is not None and 2 <= player_count <= 6:
+                if player_count != self.player_count:
+                    need_stack_reset = True
                 self.player_count = player_count
             if starting_stack_bb is not None and starting_stack_bb >= 4.0:
-                self.starting_stack_bb = round(float(starting_stack_bb), 1)
+                new_stack = round(float(starting_stack_bb), 1)
+                if abs(new_stack - self.starting_stack_bb) > 1e-6:
+                    need_stack_reset = True
+                self.starting_stack_bb = new_stack
             if rake_pct is not None and 0.0 <= rake_pct <= 0.2:
                 self.rake_pct = float(rake_pct)
             if pace is not None and pace in {0.5, 1.0, 2.0}:
                 self.pace = float(pace)
-            if tournament_id is not None:
+            if tournament_id is not None and tournament_id != self.tournament_id:
                 self.tournament_id = tournament_id
-                self._init_tournament()
+                need_stack_reset = True
             elif self._tourn_clock is not None:
                 self._tourn_clock.pace = self.pace
-                if len(self._tourn_stacks_chips) != self.player_count:
-                    self._init_tournament()
+
             if reset_stats:
                 self.hand_number = 0
                 self.total_bb = 0.0
                 self._hud = SessionHUD()
-                self._init_tournament()
+            if need_stack_reset or len(self._cash_stacks_bb) != self.player_count:
+                self._reset_stacks()
+
             self._start_new_hand_unlocked()
             return self._snapshot_unlocked()
 
     def new_hand(self) -> dict[str, Any]:
-        """Deal the next hand, rotating hero's seat."""
+        """Deal the next hand, rotating the Dealer (D) button clockwise while preserving cash."""
         with self._lock:
             self._start_new_hand_unlocked()
             return self._snapshot_unlocked()
 
     def _start_new_hand_unlocked(self) -> None:
         self.hand_number += 1
-        self.hero_seat = (self.hand_number - 1) % self.player_count
+        n = self.player_count
+        # Dealer button rotates clockwise around fixed physical seats (occ_idx 0..n-1)
+        self.button_occ = (self.hand_number - 1) % n
+        # In 2p HU, button is SB (pk_seat=0); in 3-6p, seat after button is SB (pk_seat=0)
+        sb_occ = self.button_occ if n == 2 else (self.button_occ + 1) % n
+        self._pk_to_occ = [(sb_occ + pk) % n for pk in range(n)]
+        self._occ_to_pk = [0] * n
+        for pk, occ in enumerate(self._pk_to_occ):
+            self._occ_to_pk[occ] = pk
+        self.hero_seat = self._occ_to_pk[0]
         self.recent_actions = []
 
         tourn_tag = ""
         if self._tourn_clock is not None:
             self._tourn_clock.on_new_hand()
             bb_chips = max(1, self._tourn_clock.current_bb)
-            stacks = tuple(max(2.0, round(ch / bb_chips, 1)) for ch in self._tourn_stacks_chips)
+            stacks_by_occ = [max(2.0, round(ch / bb_chips, 1)) for ch in self._tourn_stacks_chips]
             tourn_tag = self._tourn_clock.prompt_tag()
         else:
-            stacks = tuple(self.starting_stack_bb for _ in range(self.player_count))
+            # Preserve cash across hands; auto-rebuy busted seats (< 1.0 BB)
+            for occ in range(n):
+                if self._cash_stacks_bb[occ] < 1.0:
+                    self._cash_stacks_bb[occ] = round(self.starting_stack_bb, 1)
+            stacks_by_occ = list(self._cash_stacks_bb)
 
+        pk_stacks = tuple(stacks_by_occ[self._pk_to_occ[pk]] for pk in range(n))
         seat_hud: dict[int, OpponentStats] = {
-            idx: self._hud.get("hero" if idx == self.hero_seat else f"bot_{idx}")
-            for idx in range(self.player_count)
+            pk: self._hud.get(self._player_id(self._pk_to_occ[pk])) for pk in range(n)
         }
         self.hand = HoldemHand(
-            starting_stacks_bb=stacks,
+            starting_stacks_bb=pk_stacks,
             rake_pct=self.rake_pct if self._tourn_clock is None else 0.0,
             rake_cap_bb=self.rake_cap_bb,
             tournament_tag=tourn_tag,
@@ -235,13 +280,74 @@ class GameSession:
         )
         self.event_log = [
             (
-                f"Hand #{self.hand_number} ({self.player_count}p) "
-                f"- You are {self.hand.positions[self.hero_seat]}"
+                f"Hand #{self.hand_number} ({n}p) "
+                f"- You are {self.hand.positions[self.hero_seat]} "
+                f"| D: {self._seat_name(self.button_occ)}"
             )
         ]
         self.last_llm_prompt = ""
         self.last_llm_action = ""
         self._advance_bots_unlocked()
+
+    def _record_action_event(
+        self,
+        *,
+        pk_actor: int,
+        applied: Action,
+        street: int,
+        is_hero: bool,
+    ) -> None:
+        if self.hand is None:
+            return
+        occ = self._pk_to_occ[pk_actor]
+        hex_slots = HEX_SEAT_SLOTS[self.player_count]
+        table_slot = hex_slots[occ]
+        pos = self.hand.positions[pk_actor]
+        self.recent_actions.append({
+            "seat": pk_actor,
+            "table_slot": table_slot,
+            "position": pos,
+            "name": self._seat_name(occ),
+            "is_hero": is_hero,
+            "kind": applied.kind,
+            "action": applied.to_str(),
+            "callout": _action_callout(applied),
+            "street": STREET_NAMES[street],
+            "board": [card_to_str(c) for c in self.hand.board_cards],
+            "pot_bb": round(chips_to_bb(self.hand.state.total_pot_amount), 1),
+            "aggressive": applied.kind in {"b", "r", "a"},
+        })
+
+    def _finalize_hand_unlocked(self) -> None:
+        if self.hand is None or not self.hand.is_over:
+            return
+        payoffs = self.hand.payoffs_bb()
+        hero_pay = payoffs[self.hero_seat]
+        self.total_bb = round(self.total_bb + hero_pay, 1)
+
+        if self._tourn_clock is not None:
+            bb_chips = self._tourn_clock.current_bb
+            for pk, pay_bb in enumerate(payoffs):
+                occ = self._pk_to_occ[pk]
+                updated = self._tourn_stacks_chips[occ] + round(pay_bb * bb_chips)
+                if updated < bb_chips:
+                    self._tourn_stacks_chips[occ] = self._tourn_clock.structure.initial_stack_chips
+                    self.event_log.append(f"{self._seat_name(occ)} rebought (tournament)")
+                else:
+                    self._tourn_stacks_chips[occ] = updated
+        else:
+            for pk, pay_bb in enumerate(payoffs):
+                occ = self._pk_to_occ[pk]
+                updated = round(self._cash_stacks_bb[occ] + pay_bb, 1)
+                if updated < 1.0:
+                    self._cash_stacks_bb[occ] = round(self.starting_stack_bb, 1)
+                    self.event_log.append(
+                        f"{self._seat_name(occ)} busted -> auto-rebuy {self.starting_stack_bb:.0f} BB"
+                    )
+                else:
+                    self._cash_stacks_bb[occ] = updated
+
+        self.event_log.append(f"Result: You {hero_pay:+.1f} BB (Session: {self.total_bb:+.1f} BB)")
 
     def _advance_bots_unlocked(self) -> None:
         if self.hand is None:
@@ -249,6 +355,7 @@ class GameSession:
         bot = self._get_bot(self.opponent_spec)
         while not self.hand.is_over and self.hand.actor_index != self.hero_seat:
             actor = self.hand.actor_index
+            occ = self._pk_to_occ[actor]
             street = self.hand.street_index
             pos = self.hand.positions[actor]
             prompt = self.hand.format_prompt(actor)
@@ -259,46 +366,26 @@ class GameSession:
             )
             raw_act = bot.act(self.hand)
             applied, was_legal = self.hand.apply(raw_act)
-            self._hud.record(f"bot_{actor}", self.hand_number, street, applied.kind)
+            self._hud.record(self._player_id(occ), self.hand_number, street, applied.kind)
             if self._tourn_clock is not None:
                 self._tourn_clock.on_action(street, applied.kind, is_reraise=prior_raises >= 1)
 
             self.last_llm_prompt = prompt
             self.last_llm_action = applied.to_str()
-            self.recent_actions.append({
-                "seat": actor,
-                "position": pos,
-                "name": bot.name,
-                "kind": applied.kind,
-                "action": applied.to_str(),
-                "callout": _action_callout(applied),
-                "street": STREET_NAMES[street],
-                "pot_bb": round(chips_to_bb(self.hand.state.total_pot_amount), 1),
-                "aggressive": applied.kind in {"b", "r", "a"},
-            })
+            self._record_action_event(
+                pk_actor=actor,
+                applied=applied,
+                street=street,
+                is_hero=False,
+            )
             note = "" if was_legal else f" (sanitized from {raw_act.to_str()})"
-            self.event_log.append(f"{pos} ({bot.name}): {applied.to_str()}{note}")
+            self.event_log.append(f"{pos} ({self._seat_name(occ)}): {applied.to_str()}{note}")
 
         if self.hand.is_over:
-            payoffs = self.hand.payoffs_bb()
-            hero_pay = payoffs[self.hero_seat]
-            self.total_bb = round(self.total_bb + hero_pay, 1)
-            if self._tourn_clock is not None:
-                bb_chips = self._tourn_clock.current_bb
-                for idx, pay_bb in enumerate(payoffs):
-                    updated = self._tourn_stacks_chips[idx] + round(pay_bb * bb_chips)
-                    # Auto-rebuy busted seats in demo play so table keeps running smoothly
-                    self._tourn_stacks_chips[idx] = (
-                        updated
-                        if updated >= bb_chips
-                        else self._tourn_clock.structure.initial_stack_chips
-                    )
-            self.event_log.append(
-                f"Result: You {hero_pay:+.1f} BB (Session: {self.total_bb:+.1f} BB)"
-            )
+            self._finalize_hand_unlocked()
 
     def submit_action(self, action_str: str) -> dict[str, Any]:
-        """Apply hero's action and advance opponents until hero's next turn or showdown."""
+        """Apply hero's action and advance remaining players consistently step-by-step."""
         with self._lock:
             if self.hand is None or self.hand.is_over:
                 return self._snapshot_unlocked()
@@ -318,6 +405,12 @@ class GameSession:
             if self._tourn_clock is not None:
                 self._tourn_clock.on_action(street, applied.kind, is_reraise=prior_raises >= 1)
 
+            self._record_action_event(
+                pk_actor=self.hero_seat,
+                applied=applied,
+                street=street,
+                is_hero=True,
+            )
             pos = self.hand.positions[self.hero_seat]
             note = "" if was_legal else " (adjusted to legal)"
             self.event_log.append(f"You ({pos}): {applied.to_str()}{note}")
@@ -336,27 +429,50 @@ class GameSession:
         hand = self.hand
         st = hand.state
         is_over = hand.is_over
-        bot_name = self._get_bot(self.opponent_spec).name
+        hex_slots = HEX_SEAT_SLOTS[self.player_count]
+        dealer_slot = hex_slots[self.button_occ]
 
         players: list[dict[str, Any]] = []
-        for idx in range(hand.player_count):
-            is_hero = idx == self.hero_seat
+        slot_map: dict[int, dict[str, Any]] = {}
+        for occ in range(self.player_count):
+            pk = self._occ_to_pk[occ]
+            table_slot = hex_slots[occ]
+            is_hero = occ == 0
             show_cards = is_hero or is_over
-            cards = [card_to_str(c) for c in hand.hole_cards(idx)] if show_cards else ["??", "??"]
-            hud_obj = self._hud.get("hero" if is_hero else f"bot_{idx}")
-            players.append({
-                "index": idx,
-                "position": hand.positions[idx],
+            cards = [card_to_str(c) for c in hand.hole_cards(pk)] if show_cards else ["??", "??"]
+            hud_obj = self._hud.get(self._player_id(occ))
+            p_dict: dict[str, Any] = {
+                "index": pk,
+                "occ_index": occ,
+                "table_slot": table_slot,
+                "position": hand.positions[pk],
                 "is_hero": is_hero,
-                "name": "You" if is_hero else bot_name,
+                "is_dealer": occ == self.button_occ,
+                "name": self._seat_name(occ),
                 "cards": cards,
-                "stack_bb": round(chips_to_bb(st.stacks[idx]), 1),
-                "bet_bb": round(chips_to_bb(st.bets[idx]), 1),
-                "active": bool(st.statuses[idx]),
-                "is_turn": (not is_over) and hand.actor_index == idx,
-                "payoff_bb": round(hand.payoffs_bb()[idx], 1) if is_over else None,
+                "stack_bb": round(chips_to_bb(st.stacks[pk]), 1),
+                "bet_bb": round(chips_to_bb(st.bets[pk]), 1),
+                "active": bool(st.statuses[pk]),
+                "is_turn": (not is_over) and hand.actor_index == pk,
+                "payoff_bb": round(hand.payoffs_bb()[pk], 1) if is_over else None,
                 "hud": hud_obj.to_dict(),
-            })
+                "occupied": True,
+            }
+            players.append(p_dict)
+            slot_map[table_slot] = p_dict
+
+        # Always emit all 6 hexagonal seats so <6 players visibly show empty seats
+        table_slots: list[dict[str, Any]] = []
+        for slot in range(6):
+            if slot in slot_map:
+                table_slots.append(slot_map[slot])
+            else:
+                table_slots.append({
+                    "table_slot": slot,
+                    "occupied": False,
+                    "is_hero": False,
+                    "is_dealer": False,
+                })
 
         legal_payload: dict[str, Any] | None = None
         hero_prompt = ""
@@ -373,6 +489,7 @@ class GameSession:
                 "max_bet_or_raise_bb": info.max_bet_or_raise_bb,
                 "pot_bb": round(info.pot_bb, 1),
                 "hero_stack_bb": round(info.hero_stack_bb, 1),
+                "street": STREET_NAMES[hand.street_index],
             }
             hero_prompt = hand.format_prompt(self.hero_seat)
 
@@ -402,445 +519,708 @@ class GameSession:
             "tournament_id": self.tournament_id,
             "tournament": tourn_info,
             "pace": self.pace,
+            "dealer_slot": dealer_slot,
             "opponent": self.opponent_spec,
             "available_opponents": self.available_opponents(),
             "street": STREET_NAMES[hand.street_index] if not is_over else "showdown",
             "pot_bb": round(chips_to_bb(st.total_pot_amount), 1),
             "board": [card_to_str(c) for c in hand.board_cards],
-            "players": players,
             "is_over": is_over,
-            "hero_payoff_bb": round(hand.payoffs_bb()[self.hero_seat], 1) if is_over else None,
+            "hero_seat": self.hero_seat,
+            "players": players,
+            "table_slots": table_slots,
             "legal": legal_payload,
-            "recent_actions": list(self.recent_actions),
             "hero_prompt": hero_prompt,
             "last_llm_prompt": self.last_llm_prompt,
             "last_llm_action": self.last_llm_action,
-            "log": self.event_log[-18:],
+            "recent_actions": list(self.recent_actions),
+            "event_log": self.event_log[-14:],
         }
 
 
-MANIFEST_JSON: str = json.dumps({
+MANIFEST_JSON = json.dumps({
     "name": "LLM Hold 'em 34j",
-    "short_name": "LLM Hold'em",
+    "short_name": "Hold'em 34j",
     "start_url": "/",
     "display": "standalone",
-    "background_color": "#071a14",
-    "theme_color": "#0b3d2e",
-    "description": "Play 2-6p No-Limit Texas Hold'em & Tournaments against local LLMs.",
+    "background_color": "#091812",
+    "theme_color": "#0d281f",
+    "icons": [],
 })
 
-# ruff: noqa: E501
-INDEX_HTML: str = """<!doctype html>
+INDEX_HTML = """<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<meta name="theme-color" content="#0b3d2e" />
-<link rel="manifest" href="/manifest.json" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d281f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
 <title>LLM Hold 'em 34j</title>
 <style>
   :root {
-    --bg: #071611;
-    --felt: radial-gradient(ellipse at center, #14634a 0%, #0b3d2e 65%, #07261d 100%);
-    --panel: rgba(10, 26, 20, 0.94);
-    --border: rgba(255, 255, 255, 0.13);
-    --gold: #facc15;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --red: #dc2626;
-    --blue: #2563eb;
-    --green: #16a34a;
-    --amber: #ea580c;
+    --bg: #07130f;
+    --felt-center: #166041;
+    --felt-edge: #0a3524;
+    --rail: #231811;
+    --rail-hi: #473224;
+    --panel: #10261e;
+    --border: #235340;
+    --text: #eef7f2;
+    --muted: #93b8a6;
+    --gold: #f5c542;
+    --red: #e54d4d;
+    --blue: #3b82f6;
+    --green: #22c55e;
+    --orange: #f97316;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
     margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: var(--bg); color: var(--text); min-height: 100dvh;
-    display: flex; flex-direction: column;
+    background: radial-gradient(circle at top, #123628 0%, var(--bg) 70%);
+    color: var(--text); min-height: 100dvh; display: flex; flex-direction: column;
+    padding: env(safe-area-inset-top) 8px env(safe-area-inset-bottom);
+  }
+  .wrap {
+    width: 100%; max-width: 520px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 8px; padding: 6px 0 18px;
   }
   header {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 8px; padding: 10px 14px; background: var(--panel);
-    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    background: rgba(16,38,30,0.92); border: 1px solid var(--border);
+    border-radius: 12px; padding: 8px 12px; gap: 8px;
   }
-  .brand { font-weight: 800; font-size: 1rem; color: var(--gold); }
-  .stats { display: flex; gap: 10px; font-size: 0.82rem; color: var(--muted); }
-  .stats b { color: var(--text); }
-  .controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  select, button {
-    font: inherit; font-size: 0.82rem; border-radius: 10px; border: 1px solid var(--border);
-    background: #102a21; color: var(--text); padding: 6px 8px; cursor: pointer;
-  }
+  .brand { font-weight: 800; font-size: 1rem; letter-spacing: 0.2px; }
+  .stats { font-size: 0.8rem; color: var(--muted); text-align: right; }
+  .stats b { color: var(--gold); }
   .tourn-bar {
-    display: none; justify-content: center; gap: 14px; flex-wrap: wrap;
-    background: linear-gradient(90deg, #422006, #713f12, #422006);
-    color: #fef08a; font-size: 0.82rem; font-weight: 700; padding: 6px 12px;
-    border-bottom: 1px solid rgba(250,204,21,0.35);
+    display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+    background: linear-gradient(90deg, rgba(245,197,66,0.16), rgba(249,115,22,0.12));
+    border: 1px solid rgba(245,197,66,0.45); border-radius: 10px; padding: 6px 10px;
+    font-size: 0.78rem;
   }
-  main {
-    flex: 1; display: flex; flex-direction: column; align-items: center;
-    justify-content: space-between; padding: 10px; gap: 10px;
-    max-width: 820px; width: 100%; margin: 0 auto;
+  .tourn-bar.show { display: flex; }
+  .tourn-bar b { color: var(--gold); }
+  .cfg {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    background: rgba(16,38,30,0.8); border: 1px solid var(--border);
+    border-radius: 12px; padding: 8px;
   }
-  .table {
-    width: 100%; flex: 1; min-height: 360px; border-radius: 32px;
-    background: var(--felt); border: 4px solid #1f4f3e;
-    box-shadow: inset 0 0 42px rgba(0,0,0,0.48), 0 12px 32px rgba(0,0,0,0.5);
-    padding: 14px; display: flex; flex-direction: column; justify-content: space-between;
-    gap: 12px; position: relative;
+  .cfg label {
+    display: flex; flex-direction: column; gap: 2px;
+    font-size: 0.66rem; color: var(--muted); text-transform: uppercase;
   }
-  .opponents {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
-    gap: 8px; width: 100%;
+  select, input[type=number] {
+    background: #0a1b15; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 6px; font-size: 0.8rem; width: 100%;
   }
-  .seat {
-    position: relative; background: rgba(6, 20, 15, 0.78); border: 1.5px solid var(--border);
-    border-radius: 14px; padding: 8px 10px; text-align: center;
-    transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
+
+  /* Vertically long stadium (half-disk + rectangle + half-disk) + 6-seat hexagon */
+  .poker-stage {
+    position: relative;
+    width: 100%;
+    max-width: 440px;
+    height: 560px;
+    margin: 4px auto;
   }
-  .seat.turn { border-color: var(--gold); box-shadow: 0 0 16px rgba(250,204,21,0.4); }
-  .seat.acting-bet {
-    border-color: #fb923c !important;
-    box-shadow: 0 0 24px rgba(251,146,60,0.85) !important;
-    transform: translateY(-4px) scale(1.03);
+  .felt-stadium {
+    position: absolute;
+    top: 64px;
+    bottom: 72px;
+    left: 62px;
+    right: 62px;
+    border-radius: 9999px;
+    background: radial-gradient(ellipse at 50% 45%, var(--felt-center) 0%, var(--felt-edge) 100%);
+    border: 10px solid var(--rail);
+    box-shadow:
+      0 0 0 2px var(--rail-hi),
+      inset 0 0 0 2px rgba(245,197,66,0.22),
+      inset 0 0 36px rgba(0,0,0,0.55),
+      0 14px 32px rgba(0,0,0,0.6);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 18px 12px;
   }
-  .seat.acting-soft {
-    border-color: #38bdf8 !important;
-    box-shadow: 0 0 18px rgba(56,189,248,0.65) !important;
-    transform: translateY(-2px);
+  .felt-stadium::before {
+    content: "";
+    position: absolute;
+    inset: 12px;
+    border-radius: 9999px;
+    border: 1px dashed rgba(245,197,66,0.18);
+    pointer-events: none;
   }
-  .seat.folded { opacity: 0.42; }
+
+  /* 6 hexagonal seat anchor coordinates around the vertically long stadium */
+  .seat-slot {
+    position: absolute;
+    width: 124px;
+    z-index: 4;
+  }
+  .seat-slot.slot-0 { bottom: 0; left: 50%; transform: translateX(-50%); width: 158px; z-index: 6; }
+  .seat-slot.slot-1 { bottom: 132px; left: 0; }
+  .seat-slot.slot-2 { top: 124px; left: 0; }
+  .seat-slot.slot-3 { top: 0; left: 50%; transform: translateX(-50%); width: 146px; }
+  .seat-slot.slot-4 { top: 124px; right: 0; }
+  .seat-slot.slot-5 { bottom: 132px; right: 0; }
+
+  .seat-card {
+    position: relative;
+    background: rgba(8,22,17,0.92);
+    border: 1.5px solid rgba(147,184,166,0.3);
+    border-radius: 12px;
+    padding: 6px 7px;
+    transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;
+    backdrop-filter: blur(4px);
+  }
+  .seat-card.hero { border-color: rgba(59,130,246,0.7); }
+  .seat-card.empty {
+    background: rgba(8,22,17,0.36);
+    border: 1.5px dashed rgba(147,184,166,0.22);
+    color: rgba(147,184,166,0.45);
+    text-align: center;
+    padding: 14px 6px;
+    font-size: 0.72rem;
+    font-weight: 600;
+  }
+  .seat-card.folded { opacity: 0.42; }
+  .seat-card.turn {
+    border-color: var(--gold);
+    box-shadow: 0 0 0 2px rgba(245,197,66,0.45);
+  }
+  .seat-card.acting-bet {
+    border-color: var(--orange);
+    box-shadow: 0 0 18px rgba(249,115,22,0.8);
+    transform: scale(1.06);
+  }
+  .seat-card.acting-call {
+    border-color: var(--blue);
+    box-shadow: 0 0 14px rgba(59,130,246,0.65);
+    transform: scale(1.04);
+  }
+  .seat-card.acting-fold {
+    border-color: #64748b;
+    transform: scale(0.96);
+  }
+
+  /* Moving Dealer (D) button puck */
+  .dealer-puck {
+    position: absolute;
+    top: -10px;
+    right: -8px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #fff7cc 0%, var(--gold) 60%, #b47b08 100%);
+    color: #1a1200;
+    font-weight: 900;
+    font-size: 0.78rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid #fff;
+    box-shadow: 0 3px 8px rgba(0,0,0,0.6);
+    z-index: 8;
+  }
+
+  .seat-top {
+    display: flex; justify-content: space-between; align-items: center; gap: 4px;
+    font-size: 0.7rem;
+  }
+  .seat-name {
+    font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 72px;
+  }
+  .pos-pill {
+    background: rgba(255,255,255,0.1); color: var(--gold); font-weight: 800;
+    padding: 1px 5px; border-radius: 999px; font-size: 0.62rem;
+  }
+  .seat-mid {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: 4px;
+  }
+  .stack-txt { font-size: 0.74rem; font-weight: 800; color: #e2f7ec; }
+  .bet-pill {
+    display: inline-block; background: rgba(249,115,22,0.22); color: #fdba74;
+    border: 1px solid rgba(249,115,22,0.45); border-radius: 999px;
+    padding: 0 5px; font-size: 0.66rem; font-weight: 800;
+  }
+  .hud-mini {
+    font-size: 0.6rem; color: var(--muted); margin-top: 3px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* Animated floating action callout badge */
   .callout-badge {
-    position: absolute; top: -14px; left: 50%; transform: translateX(-50%);
-    padding: 3px 10px; border-radius: 999px; font-weight: 900; font-size: 0.76rem;
-    white-space: nowrap; z-index: 10; box-shadow: 0 4px 12px rgba(0,0,0,0.5);
-    animation: popIn 0.28s cubic-bezier(0.2, 1.4, 0.4, 1);
+    position: absolute; top: -15px; left: 50%; transform: translateX(-50%);
+    padding: 2px 9px; border-radius: 999px; font-size: 0.68rem; font-weight: 900;
+    letter-spacing: 0.4px; white-space: nowrap; pointer-events: none; z-index: 12;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.55);
+    animation: popBounce 0.32s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .callout-aggr { background: linear-gradient(135deg, #f97316, #dc2626); color: #fff; }
-  .callout-call { background: #2563eb; color: #fff; }
+  .callout-bet { background: linear-gradient(135deg, #f97316, #dc2626); color: #fff; }
+  .callout-call { background: linear-gradient(135deg, #2563eb, #1d4ed8); color: #fff; }
+  .callout-check { background: linear-gradient(135deg, #16a34a, #15803d); color: #fff; }
   .callout-fold { background: #475569; color: #e2e8f0; }
-  @keyframes popIn {
+  @keyframes popBounce {
     0% { opacity: 0; transform: translate(-50%, 8px) scale(0.7); }
+    70% { opacity: 1; transform: translate(-50%, -3px) scale(1.08); }
     100% { opacity: 1; transform: translate(-50%, 0) scale(1); }
   }
-  @keyframes potPulse {
-    0% { transform: scale(1); }
-    45% { transform: scale(1.14); background: rgba(234,88,12,0.75); }
-    100% { transform: scale(1); }
-  }
-  .pot-pulse { animation: potPulse 0.45s ease; }
-  .seat-head { display: flex; justify-content: center; gap: 5px; align-items: center; font-size: 0.78rem; }
-  .pos-badge {
-    background: var(--gold); color: #111; font-weight: 800; font-size: 0.68rem;
-    padding: 1px 6px; border-radius: 999px;
-  }
-  .hud-pill { font-size: 0.66rem; color: #94a3b8; margin-top: 2px; }
-  .stack { font-size: 0.8rem; color: #cbd5e1; margin-top: 3px; font-weight: 700; }
-  .bet-pill {
-    display: inline-block; margin-top: 4px; font-size: 0.74rem; font-weight: 800;
-    background: rgba(250,204,21,0.2); color: var(--gold); padding: 2px 8px; border-radius: 999px;
-  }
-  .center { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
-  .pot {
-    background: rgba(0,0,0,0.52); border: 1.5px solid rgba(250,204,21,0.55);
-    color: var(--gold); font-weight: 800; font-size: 1rem;
-    padding: 6px 16px; border-radius: 999px; transition: transform 0.2s;
-  }
-  .ticker {
-    min-height: 24px; font-size: 0.9rem; font-weight: 800; color: #fde68a;
-    text-shadow: 0 2px 6px rgba(0,0,0,0.6);
-  }
-  .cards { display: flex; gap: 6px; justify-content: center; min-height: 54px; align-items: center; }
+
+  .cards { display: flex; gap: 3px; align-items: center; justify-content: center; flex-wrap: nowrap; }
   .card {
-    width: 40px; height: 56px; border-radius: 7px; background: #fff; color: #111;
+    width: 28px; height: 39px; border-radius: 5px; background: #fff; color: #111;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 1rem; line-height: 1; box-shadow: 0 3px 8px rgba(0,0,0,0.42);
+    font-weight: 800; font-size: 0.78rem; line-height: 1;
+    box-shadow: 0 2px 5px rgba(0,0,0,0.45);
   }
-  .card.red { color: var(--red); }
+  .card.board-card { width: 38px; height: 52px; font-size: 0.96rem; border-radius: 7px; }
+  .card.hero-card { width: 34px; height: 46px; font-size: 0.9rem; border-radius: 6px; }
+  .card.red { color: #c81e1e; }
   .card.back {
-    background: repeating-linear-gradient(45deg, #1e3a8a, #1e3a8a 6px, #1d4ed8 6px, #1d4ed8 12px);
-    color: transparent; border: 2px solid #cbd5e1;
+    background: repeating-linear-gradient(45deg, #1e3a5f, #1e3a5f 4px, #142842 4px, #142842 8px);
+    border: 1.5px solid #93c5fd; color: transparent;
   }
-  .hero-area { display: flex; justify-content: center; }
+
+  .pot-pill {
+    background: rgba(0,0,0,0.48); border: 1px solid rgba(245,197,66,0.5);
+    border-radius: 999px; padding: 4px 12px; font-weight: 800; color: var(--gold);
+    font-size: 0.86rem; transition: transform 0.22s;
+  }
+  .pot-pill.pulse { transform: scale(1.16); background: rgba(249,115,22,0.4); }
+  .street-lbl {
+    font-size: 0.68rem; text-transform: uppercase; letter-spacing: 1px;
+    color: rgba(238,247,242,0.78); font-weight: 700;
+  }
+  .action-ticker {
+    min-height: 22px; text-align: center; font-size: 0.78rem; font-weight: 800;
+    color: #fde68a; background: rgba(0,0,0,0.34); border-radius: 999px;
+    padding: 3px 10px; max-width: 96%;
+  }
   .facing-alert {
-    text-align: center; font-weight: 800; font-size: 0.88rem; color: #fed7aa;
-    background: rgba(234,88,12,0.28); border: 1px solid rgba(251,146,60,0.6);
-    padding: 6px 10px; border-radius: 10px;
+    display: none; text-align: center; padding: 6px 10px; border-radius: 10px;
+    background: rgba(249,115,22,0.2); border: 1px solid rgba(249,115,22,0.7);
+    color: #fed7aa; font-weight: 800; font-size: 0.84rem;
   }
-  .banner {
-    text-align: center; font-weight: 800; font-size: 1rem; padding: 8px 14px;
-    border-radius: 12px; background: rgba(0,0,0,0.6);
+  .facing-alert.show { display: block; }
+  .result-banner {
+    text-align: center; padding: 8px 12px; border-radius: 12px; font-weight: 800;
+    font-size: 0.94rem; background: rgba(245,197,66,0.16); border: 1px solid var(--gold);
+    color: var(--gold);
   }
-  .banner.win { color: #4ade80; }
-  .banner.lose { color: #f87171; }
-  .action-bar {
-    width: 100%; background: var(--panel); border: 1px solid var(--border);
-    border-radius: 18px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  .controls {
+    background: rgba(16,38,30,0.94); border: 1px solid var(--border);
+    border-radius: 14px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
   }
-  .btn-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .btn-act {
-    padding: 13px 8px; font-weight: 800; font-size: 0.95rem; border: none;
-    border-radius: 12px; color: #fff;
+  .btn-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+  button {
+    border: none; border-radius: 11px; padding: 12px 6px; font-weight: 800; font-size: 0.9rem;
+    color: #fff; cursor: pointer; touch-action: manipulation; transition: opacity 0.15s;
   }
-  .btn-fold { background: #7f1d1d; }
+  button:disabled { opacity: 0.32; cursor: not-allowed; }
+  .btn-fold { background: #4b5563; }
   .btn-call { background: var(--blue); }
-  .btn-raise { background: var(--green); }
-  .btn-allin { background: var(--amber); }
-  .btn-next {
-    background: var(--gold); color: #111; width: 100%; padding: 14px;
-    font-weight: 800; border: none; border-radius: 12px; font-size: 1rem;
+  .btn-allin { background: var(--red); }
+  .btn-bet { background: var(--green); color: #052e16; }
+  .btn-next { background: var(--gold); color: #1c1917; width: 100%; font-size: 1rem; }
+  .slider-row { display: flex; align-items: center; gap: 8px; }
+  input[type=range] { flex: 1; accent-color: var(--gold); height: 28px; }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; }
+  .presets button {
+    flex: 1 1 22%; padding: 7px 4px; font-size: 0.78rem; background: #143628;
+    border: 1px solid var(--border); color: var(--text);
   }
-  .btn-act:disabled { opacity: 0.35; cursor: not-allowed; }
-  .sizing { display: flex; flex-direction: column; gap: 6px; }
-  .presets { display: flex; gap: 6px; flex-wrap: wrap; }
-  .presets button { flex: 1; font-size: 0.78rem; padding: 6px 4px; background: #14362a; }
-  .slider-row { display: flex; align-items: center; gap: 10px; }
-  input[type=range] { flex: 1; accent-color: var(--gold); }
   details {
-    width: 100%; background: var(--panel); border: 1px solid var(--border);
-    border-radius: 14px; padding: 8px 12px; font-size: 0.8rem; color: var(--muted);
+    background: rgba(16,38,30,0.75); border: 1px solid var(--border);
+    border-radius: 12px; padding: 8px 10px; font-size: 0.78rem;
   }
-  summary { cursor: pointer; font-weight: 700; color: var(--text); }
-  pre { white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; font-size: 0.74rem; color: #cbd5e1; }
+  summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+  .log {
+    margin-top: 6px; font-family: ui-monospace, monospace; font-size: 0.74rem;
+    color: #cde3d7; max-height: 150px; overflow-y: auto; line-height: 1.45;
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">♠ LLM Hold 'em 34j</div>
-  <div class="stats">
-    <span>Hands: <b id="st-hands">0</b></span>
-    <span>Net: <b id="st-net">0.0 BB</b></span>
-    <span>Rate: <b id="st-rate">0.0 BB/100</b></span>
-  </div>
-  <div class="controls">
-    <select id="sel-opp" title="Opponent"></select>
-    <select id="sel-players" title="Players">
-      <option value="2">2p HU</option>
-      <option value="3">3p</option>
-      <option value="4">4p</option>
-      <option value="5">5p</option>
-      <option value="6">6p Max</option>
-    </select>
-    <select id="sel-mode" title="Cash or Tournament">
-      <option value="none">Cash 0% Rake</option>
-      <option value="rake5">Cash 5% Rake</option>
-      <option value="turbo_4k_5m">Tourn: 4k / 5m</option>
-      <option value="deep_30k_3m">Tourn: 30k / 3m</option>
-    </select>
-    <select id="sel-pace" title="Tournament Pace">
-      <option value="0.5">0.5x</option>
-      <option value="1.0" selected>1x</option>
-      <option value="2.0">2x</option>
-    </select>
-    <button id="btn-reset" title="Reset session">Reset</button>
-  </div>
-</header>
+<div class="wrap">
+  <header>
+    <div class="brand">LLM Hold 'em 34j</div>
+    <div class="stats" id="stats">Hand #1 &bull; <b>+0.0 BB</b></div>
+  </header>
 
-<div class="tourn-bar" id="tourn-bar"></div>
+  <div class="tourn-bar" id="tournBar"></div>
 
-<main>
-  <section class="table">
-    <div class="opponents" id="opponents"></div>
-    <div class="center">
-      <div class="pot" id="pot">Pot: 0.0 BB · PRE</div>
-      <div class="ticker" id="ticker"></div>
-      <div class="cards" id="board"></div>
-      <div id="result-banner" class="banner" style="display:none"></div>
+  <div class="cfg">
+    <label>Opponent
+      <select id="oppSel"></select>
+    </label>
+    <label>Players
+      <select id="playersSel">
+        <option value="2">2p (HU)</option>
+        <option value="3">3p</option>
+        <option value="4">4p</option>
+        <option value="5">5p</option>
+        <option value="6">6-Max</option>
+      </select>
+    </label>
+    <label>Stack (BB)
+      <input id="stackInp" type="number" min="4" max="200" step="5" value="100">
+    </label>
+    <label>Mode / Tourn
+      <select id="tournSel">
+        <option value="none">Cash Game</option>
+        <option value="turbo_4k_5m">Tourn 4k / 5m</option>
+        <option value="deep_30k_3m">Tourn 30k / 3m</option>
+      </select>
+    </label>
+    <label>Rake
+      <select id="rakeSel">
+        <option value="0">0% (No Rake)</option>
+        <option value="0.05">5% (Cap 3BB)</option>
+      </select>
+    </label>
+    <label>Tourn Pace
+      <select id="paceSel">
+        <option value="0.5">0.5x Fast</option>
+        <option value="1">1.0x Normal</option>
+        <option value="2">2.0x Slow</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="poker-stage" id="pokerStage">
+    <div class="felt-stadium">
+      <div class="street-lbl" id="streetLbl">PREFLOP</div>
+      <div class="pot-pill" id="potPill">Pot: 1.5 BB</div>
+      <div class="cards" id="boardCards"></div>
+      <div class="action-ticker" id="actionTicker">Ready</div>
     </div>
-    <div class="hero-area" id="hero"></div>
-  </section>
+    <div id="hexSeats"></div>
+  </div>
 
-  <section class="action-bar" id="action-bar"></section>
+  <div class="facing-alert" id="facingAlert"></div>
+  <div id="resultBanner" class="result-banner" style="display:none"></div>
+
+  <div class="controls" id="controls">
+    <div class="btn-row">
+      <button class="btn-fold" id="btnFold" onclick="act('f')">Fold</button>
+      <button class="btn-call" id="btnCall" onclick="actCallOrCheck()">Check</button>
+      <button class="btn-allin" id="btnAllin" onclick="act('a')">All-In</button>
+    </div>
+    <div id="betBox">
+      <div class="presets" id="presetRow"></div>
+      <div class="slider-row" style="margin-top:6px">
+        <input type="range" id="betSlider" min="1" max="100" step="0.5" oninput="syncBetLabel()">
+        <button class="btn-bet" id="btnBet" style="min-width:128px" onclick="actBet()">Bet</button>
+      </div>
+    </div>
+    <button class="btn-next" id="btnNext" style="display:none" onclick="newHand()">Next Hand</button>
+  </div>
 
   <details>
-    <summary>Hand Log & SpinGPT Prompt Inspector</summary>
-    <pre id="log-box"></pre>
-    <pre id="prompt-box"></pre>
+    <summary>Hand History &amp; LLM Prompt Inspector</summary>
+    <div class="log" id="eventLog"></div>
+    <div class="log" id="promptBox" style="color:#93c5fd;margin-top:6px"></div>
   </details>
-</main>
+</div>
 
 <script>
-const SUITS = { s: ["♠", false], h: ["♥", true], d: ["♦", true], c: ["♣", false] };
-let currentState = null;
-let animTimer = null;
+const SUITS = { s: "\u2660", h: "\u2665", d: "\u2666", c: "\u2663" };
+let STATE = null;
+let BUSY = false;
 
-function renderCard(code) {
-  if (!code || code === "??") return `<div class="card back">??</div>`;
-  const rank = code.slice(0, -1), s = code.slice(-1);
-  const [sym, isRed] = SUITS[s] || ["?", false];
-  return `<div class="card ${isRed ? "red" : ""}"><span>${rank}</span><span>${sym}</span></div>`;
+function cardEl(code, extraClass="") {
+  if (!code || code === "??") return `<div class="card back ${extraClass}">?</div>`;
+  const r = code[0], s = code[1];
+  const isRed = (s === "h" || s === "d");
+  return `<div class="card ${isRed ? "red" : ""} ${extraClass}"><div>${r}</div><div>${SUITS[s] || s}</div></div>`;
 }
 
-function renderSeat(p, activeCallout = null) {
-  const isActing = activeCallout && activeCallout.seat === p.index;
-  const actCls = isActing ? (activeCallout.aggressive ? "acting-bet" : "acting-soft") : "";
-  const cls = ["seat", p.is_turn ? "turn" : "", !p.active ? "folded" : "", actCls].join(" ");
-  let calloutHtml = "";
-  if (isActing) {
-    const cCls = activeCallout.aggressive ? "callout-aggr" : (activeCallout.kind === "f" ? "callout-fold" : "callout-call");
-    calloutHtml = `<div class="callout-badge ${cCls}">${activeCallout.callout}</div>`;
-  }
-  const hud = p.hud && p.hud.hands > 0 ? `<div class="hud-pill">VPIP ${p.hud.vpip}% · PFR ${p.hud.pfr}% · Shove ${p.hud.shove}% (${p.hud.hands})</div>` : "";
-  const bet = p.bet_bb > 0 ? `<div class="bet-pill">In: ${p.bet_bb.toFixed(1)} BB</div>` : "";
-  const pay = p.payoff_bb !== null ? `<div class="bet-pill">${p.payoff_bb >= 0 ? "+" : ""}${p.payoff_bb.toFixed(1)} BB</div>` : "";
-  return `
-    <div class="${cls}" id="seat-${p.index}">
-      ${calloutHtml}
-      <div class="seat-head"><span class="pos-badge">${p.position}</span><b>${p.name}</b></div>
-      ${hud}
-      <div class="cards" style="margin-top:5px">${p.cards.map(renderCard).join("")}</div>
-      <div class="stack">${p.stack_bb.toFixed(1)} BB</div>
-      ${bet}${pay}
-    </div>`;
-}
+function sleep(ms) { return new Promise(res => setTimeout(res, ms)); }
 
-async function api(path, body = null) {
-  if (animTimer) { clearTimeout(animTimer); animTimer = null; }
-  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
-  const res = await fetch(path, opts);
-  currentState = await res.json();
-  playWithAnimations(currentState);
-}
-
-function playWithAnimations(s) {
-  const actions = s.recent_actions || [];
-  if (!actions.length) {
-    render(s, null, "");
-    return;
-  }
-  let idx = 0;
-  function step() {
-    const a = actions[idx];
-    const msg = `${a.position} (${a.name}) → ${a.callout}`;
-    render(s, a, msg, idx < actions.length - 1);
-    if (a.aggressive) {
-      const potEl = document.getElementById("pot");
-      potEl.classList.remove("pot-pulse");
-      void potEl.offsetWidth;
-      potEl.classList.add("pot-pulse");
+function renderSeats(st, activeEvt=null) {
+  const container = document.getElementById("hexSeats");
+  const slots = st.table_slots || [];
+  container.innerHTML = slots.map(p => {
+    const slotCls = `seat-slot slot-${p.table_slot}`;
+    if (!p.occupied) {
+      return `<div class="${slotCls}"><div class="seat-card empty">Empty Seat</div></div>`;
     }
-    idx += 1;
-    if (idx < actions.length) {
-      animTimer = setTimeout(step, 680);
-    } else {
-      animTimer = setTimeout(() => render(s, a, msg, false), 150);
+    const isActing = activeEvt && activeEvt.table_slot === p.table_slot;
+    let actCls = "";
+    let badge = "";
+    if (isActing) {
+      if (activeEvt.aggressive) {
+        actCls = "acting-bet";
+        badge = `<div class="callout-badge callout-bet">${activeEvt.callout}</div>`;
+      } else if (activeEvt.kind === "f") {
+        actCls = "acting-fold";
+        badge = `<div class="callout-badge callout-fold">${activeEvt.callout}</div>`;
+      } else if (activeEvt.kind === "x") {
+        actCls = "acting-call";
+        badge = `<div class="callout-badge callout-check">${activeEvt.callout}</div>`;
+      } else {
+        actCls = "acting-call";
+        badge = `<div class="callout-badge callout-call">${activeEvt.callout}</div>`;
+      }
     }
-  }
-  step();
+    const dealerHtml = p.is_dealer ? `<div class="dealer-puck" title="Dealer">D</div>` : "";
+    const cls = [
+      "seat-card",
+      p.is_hero ? "hero" : "",
+      !p.active ? "folded" : "",
+      (p.is_turn && !activeEvt) ? "turn" : "",
+      actCls,
+    ].filter(Boolean).join(" ");
+    const cardCls = p.is_hero ? "hero-card" : "";
+    const betHtml = p.bet_bb > 0 ? `<span class="bet-pill">${p.bet_bb.toFixed(1)}</span>` : "";
+    const payHtml = p.payoff_bb !== null && !activeEvt
+      ? ` <b style="color:${p.payoff_bb >= 0 ? "#4ade80" : "#f87171"}">${p.payoff_bb >= 0 ? "+" : ""}${p.payoff_bb.toFixed(1)}</b>`
+      : "";
+    const hudTxt = p.hud && p.hud.hands > 0
+      ? `VPIP ${p.hud.vpip}% &bull; PFR ${p.hud.pfr}% &bull; AI ${p.hud.shove}%`
+      : "No HUD yet";
+    return `
+      <div class="${slotCls}">
+        <div class="${cls}">
+          ${dealerHtml}
+          ${badge}
+          <div class="seat-top">
+            <span class="seat-name">${p.name}</span>
+            <span class="pos-pill">${p.position}</span>
+          </div>
+          <div class="seat-mid">
+            <div class="cards">${p.cards.map(c => cardEl(c, cardCls)).join("")}</div>
+            <div style="text-align:right">
+              <div class="stack-txt">${p.stack_bb.toFixed(1)} BB${payHtml}</div>
+              ${betHtml}
+            </div>
+          </div>
+          <div class="hud-mini">${hudTxt}</div>
+        </div>
+      </div>`;
+  }).join("");
 }
 
-function render(s, activeCallout = null, tickerMsg = "", animating = false) {
-  document.getElementById("st-hands").textContent = s.completed_hands;
-  document.getElementById("st-net").textContent = `${s.total_bb >= 0 ? "+" : ""}${s.total_bb.toFixed(1)} BB`;
-  document.getElementById("st-rate").textContent = `${s.bb_per_100 >= 0 ? "+" : ""}${s.bb_per_100.toFixed(1)} BB/100`;
+function buildBetPresets(legal) {
+  const row = document.getElementById("presetRow");
+  const lo = legal.min_bet_or_raise_bb || 1.0;
+  const hi = legal.max_bet_or_raise_bb || lo;
+  const pot = legal.pot_bb || 1.5;
+  const isPre = legal.street === "pre";
+  const isRaise = legal.can_raise;
 
-  const selOpp = document.getElementById("sel-opp");
-  if (selOpp.options.length !== s.available_opponents.length) {
-    selOpp.innerHTML = s.available_opponents.map(o => `<option value="${o}">${o}</option>`).join("");
-  }
-  selOpp.value = s.opponent;
-  document.getElementById("sel-players").value = String(s.player_count);
-  document.getElementById("sel-mode").value = s.tournament_id !== "none" ? s.tournament_id : (s.rake_pct > 0 ? "rake5" : "none");
-  document.getElementById("sel-pace").value = String(s.pace);
-
-  const tBar = document.getElementById("tourn-bar");
-  if (s.tournament) {
-    const t = s.tournament;
-    tBar.style.display = "flex";
-    tBar.innerHTML = `<span>🏆 ${t.name}</span><span>Level ${t.level} · BB ${t.bb_chips}</span><span>Next Upgrade: ${t.next_upgrade_sec}s</span><span>Pace ${t.pace}x</span>`;
-  } else if (s.rake_pct > 0) {
-    tBar.style.display = "flex";
-    tBar.innerHTML = `<span>💰 Cash Game · Rake ${(s.rake_pct*100).toFixed(0)}% (cap 3 BB)</span>`;
+  let candidates = [];
+  if (isPre && !isRaise) {
+    candidates = [
+      { label: "2.5 BB", val: 2.5 },
+      { label: "3 BB", val: 3.0 },
+      { label: "4 BB", val: 4.0 },
+      { label: "Pot", val: pot },
+    ];
+  } else if (isPre && isRaise) {
+    candidates = [
+      { label: "Min", val: lo },
+      { label: "2.5x", val: Math.max(lo, (legal.call_amount_bb + 1.0) * 2.5) },
+      { label: "3x", val: Math.max(lo, (legal.call_amount_bb + 1.0) * 3.0) },
+      { label: "Pot", val: pot + legal.call_amount_bb },
+    ];
+  } else if (isRaise) {
+    candidates = [
+      { label: "Min", val: lo },
+      { label: "2.5x", val: Math.max(lo, lo * 1.25) },
+      { label: "Pot", val: pot + legal.call_amount_bb },
+    ];
   } else {
-    tBar.style.display = "none";
+    candidates = [
+      { label: "1/2 Pot", val: pot * 0.5 },
+      { label: "2/3 Pot", val: pot * 0.67 },
+      { label: "Pot", val: pot },
+    ];
   }
 
-  const opponents = s.players.filter(p => !p.is_hero);
-  const hero = s.players.find(p => p.is_hero);
-  document.getElementById("opponents").innerHTML = opponents.map(p => renderSeat(p, activeCallout)).join("");
-  document.getElementById("hero").innerHTML = hero ? renderSeat(hero, activeCallout) : "";
-  document.getElementById("pot").textContent = `Pot: ${s.pot_bb.toFixed(1)} BB · ${s.street.toUpperCase()}`;
-  document.getElementById("ticker").textContent = tickerMsg;
-  document.getElementById("board").innerHTML = s.board.length ? s.board.map(renderCard).join("") : `<span style="color:rgba(255,255,255,0.35);font-size:0.85rem">Preflop</span>`;
+  const seen = new Set();
+  const buttons = [];
+  for (const c of candidates) {
+    const clamped = Math.round(Math.min(hi, Math.max(lo, c.val)) * 2) / 2;
+    if (clamped < lo - 1e-6 || clamped > hi + 1e-6) continue;
+    const key = clamped.toFixed(1);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    buttons.push(`<button onclick="setBetVal(${clamped})">${c.label} (${key})</button>`);
+  }
+  row.innerHTML = buttons.join("");
+}
 
-  const banner = document.getElementById("result-banner");
-  if (s.is_over && !animating) {
-    const p = s.hero_payoff_bb || 0;
+function renderStatic(st, hideFinal=false) {
+  STATE = st;
+  const sign = st.total_bb >= 0 ? "+" : "";
+  const rateSign = st.bb_per_100 >= 0 ? "+" : "";
+  document.getElementById("stats").innerHTML =
+    `Hand #${st.hand_number} &bull; <b>${sign}${st.total_bb.toFixed(1)} BB</b> (${rateSign}${st.bb_per_100.toFixed(0)} BB/100)`;
+
+  const tb = document.getElementById("tournBar");
+  if (st.tournament) {
+    const t = st.tournament;
+    const mm = Math.floor(t.next_upgrade_sec / 60);
+    const ss = String(t.next_upgrade_sec % 60).padStart(2, "0");
+    tb.className = "tourn-bar show";
+    tb.innerHTML = `<span><b>${t.name}</b> &bull; L${t.level} (BB ${t.bb_chips.toLocaleString()})</span><span>Next: <b>${mm}:${ss}</b> (${t.pace}x)</span>`;
+  } else {
+    tb.className = "tourn-bar";
+  }
+
+  const oppSel = document.getElementById("oppSel");
+  if (oppSel.options.length !== st.available_opponents.length) {
+    oppSel.innerHTML = st.available_opponents.map(o => `<option value="${o}">${o}</option>`).join("");
+  }
+  oppSel.value = st.opponent;
+  document.getElementById("playersSel").value = String(st.player_count);
+  document.getElementById("stackInp").value = String(st.starting_stack_bb);
+  document.getElementById("tournSel").value = st.tournament_id || "none";
+  document.getElementById("rakeSel").value = String(st.rake_pct || 0);
+  document.getElementById("paceSel").value = String(st.pace || 1);
+
+  document.getElementById("streetLbl").textContent = (st.street || "pre").toUpperCase();
+  document.getElementById("potPill").textContent = `Pot: ${st.pot_bb.toFixed(1)} BB` + (st.rake_pct > 0 && !st.tournament ? ` (${Math.round(st.rake_pct*100)}% rake)` : "");
+  document.getElementById("boardCards").innerHTML = st.board.length
+    ? st.board.map(c => cardEl(c, "board-card")).join("")
+    : `<span style="color:rgba(255,255,255,0.45);font-size:0.78rem">Pre-flop</span>`;
+
+  renderSeats(st, null);
+
+  const hero = st.players.find(p => p.is_hero);
+  const banner = document.getElementById("resultBanner");
+  const facing = document.getElementById("facingAlert");
+  if (!hideFinal && st.is_over) {
+    const pay = hero ? hero.payoff_bb : 0;
     banner.style.display = "block";
-    banner.className = "banner " + (p >= 0 ? "win" : "lose");
-    banner.textContent = p > 0 ? `You won +${p.toFixed(1)} BB!` : (p < 0 ? `You lost ${p.toFixed(1)} BB` : "Split Pot (0.0 BB)");
+    banner.textContent = pay > 0 ? `You won +${pay.toFixed(1)} BB!` : (pay < 0 ? `You lost ${pay.toFixed(1)} BB` : "Split Pot (0.0 BB)");
+    facing.className = "facing-alert";
   } else {
     banner.style.display = "none";
   }
 
-  const bar = document.getElementById("action-bar");
-  if (animating) {
-    bar.innerHTML = `<div style="text-align:center;color:var(--gold);font-weight:700;padding:10px">Opponent acting...</div>`;
-  } else if (s.is_over) {
-    bar.innerHTML = `<button class="btn-next" onclick="api('/api/new-hand', {})">Deal Next Hand</button>`;
-  } else if (s.legal) {
-    const L = s.legal;
-    const canAggr = L.can_bet || L.can_raise;
-    const kind = L.can_raise ? "r" : "b";
-    const lo = L.min_bet_or_raise_bb ?? 1.0;
-    const hi = L.max_bet_or_raise_bb ?? lo;
-    const defAmt = Math.min(hi, Math.max(lo, Math.round((L.can_raise ? lo * 1.5 : L.pot_bb * 0.5) * 10) / 10));
-    const callLabel = L.can_check ? "Check" : `Call ${L.call_amount_bb.toFixed(1)}`;
-    const callAct = L.can_check ? "x" : "c";
-    const aggrLabel = L.can_raise ? "Raise" : "Bet";
-    const facingHtml = L.call_amount_bb > 0 ? `<div class="facing-alert">⚡ Opponent bet — ${L.call_amount_bb.toFixed(1)} BB to call</div>` : "";
+  const legal = hideFinal ? null : st.legal;
+  document.getElementById("btnNext").style.display = (!hideFinal && st.is_over) ? "block" : "none";
+  document.getElementById("btnFold").disabled = !legal || !legal.can_fold;
+  document.getElementById("btnAllin").disabled = !legal || !(legal.can_bet || legal.can_raise);
 
-    bar.innerHTML = `
-      ${facingHtml}
-      <div class="btn-row">
-        <button class="btn-act btn-fold" ${L.can_fold ? "" : "disabled"} onclick="api('/api/action',{action:'f'})">Fold</button>
-        <button class="btn-act btn-call" onclick="api('/api/action',{action:'${callAct}'})">${callLabel}</button>
-        <button class="btn-act btn-allin" ${canAggr ? "" : "disabled"} onclick="api('/api/action',{action:'a'})">All-In (${L.hero_stack_bb.toFixed(1)})</button>
-      </div>
-      ${canAggr ? `
-      <div class="sizing">
-        <div class="presets">
-          <button onclick="setAmt(${Math.min(hi, Math.max(lo, Math.round(L.pot_bb*0.33*10)/10))})">1/3 Pot</button>
-          <button onclick="setAmt(${Math.min(hi, Math.max(lo, Math.round(L.pot_bb*0.5*10)/10))})">1/2 Pot</button>
-          <button onclick="setAmt(${Math.min(hi, Math.max(lo, Math.round(L.pot_bb*0.75*10)/10))})">3/4 Pot</button>
-          <button onclick="setAmt(${Math.min(hi, Math.max(lo, Math.round(L.pot_bb*10)/10))})">Pot</button>
-        </div>
-        <div class="slider-row">
-          <input id="amt-slider" type="range" min="${lo}" max="${hi}" step="0.1" value="${defAmt}" oninput="syncAmt(this.value)" />
-          <button class="btn-act btn-raise" style="min-width:130px;padding:10px" id="btn-aggr" onclick="submitAggr('${kind}')">${aggrLabel} ${defAmt.toFixed(1)}</button>
-        </div>
-      </div>` : ""}`;
+  const btnCall = document.getElementById("btnCall");
+  if (legal && legal.can_call) {
+    btnCall.disabled = false;
+    btnCall.textContent = `Call ${legal.call_amount_bb.toFixed(1)} BB`;
+    facing.className = "facing-alert show";
+    facing.textContent = `Facing ${legal.call_amount_bb.toFixed(1)} BB to call (Pot: ${legal.pot_bb.toFixed(1)} BB)`;
+  } else if (legal && legal.can_check) {
+    btnCall.disabled = false;
+    btnCall.textContent = "Check";
+    facing.className = "facing-alert";
+  } else {
+    btnCall.disabled = true;
+    btnCall.textContent = "Check";
+    facing.className = "facing-alert";
   }
 
-  document.getElementById("log-box").textContent = s.log.join("\\n");
-  const promptLines = [];
-  if (s.hero_prompt) promptLines.push("Hero prompt: " + s.hero_prompt);
-  if (s.last_llm_prompt) promptLines.push("Last LLM prompt: " + s.last_llm_prompt + " -> " + s.last_llm_action);
-  document.getElementById("prompt-box").textContent = promptLines.join("\\n");
+  const betBox = document.getElementById("betBox");
+  if (legal && (legal.can_bet || legal.can_raise) && legal.min_bet_or_raise_bb !== null) {
+    betBox.style.display = "block";
+    const sl = document.getElementById("betSlider");
+    sl.min = String(legal.min_bet_or_raise_bb);
+    sl.max = String(legal.max_bet_or_raise_bb);
+    const defVal = Math.min(legal.max_bet_or_raise_bb, Math.max(legal.min_bet_or_raise_bb, Math.round(legal.pot_bb * 0.67 * 2) / 2));
+    sl.value = String(defVal);
+    buildBetPresets(legal);
+    syncBetLabel();
+  } else {
+    betBox.style.display = "none";
+  }
+
+  document.getElementById("eventLog").innerHTML = st.event_log.map(l => `<div>${l}</div>`).join("");
+  document.getElementById("promptBox").textContent = st.hero_prompt ? `Hero prompt: ${st.hero_prompt}` : (st.last_llm_prompt ? `Last Bot prompt: ${st.last_llm_prompt} -> ${st.last_llm_action}` : "");
 }
 
-function setAmt(v) { const sl = document.getElementById("amt-slider"); if (sl) { sl.value = v; syncAmt(v); } }
-function syncAmt(v) {
-  const btn = document.getElementById("btn-aggr");
-  if (btn && currentState?.legal) btn.textContent = `${currentState.legal.can_raise ? "Raise" : "Bet"} ${Number(v).toFixed(1)}`;
-}
-function submitAggr(kind) {
-  const sl = document.getElementById("amt-slider");
-  api("/api/action", { action: `${kind}${sl ? Number(sl.value).toFixed(1) : "1.0"}` });
+async function renderAnimated(st) {
+  const events = st.recent_actions || [];
+  if (!events.length) {
+    renderStatic(st, false);
+    return;
+  }
+  BUSY = true;
+  renderStatic(st, true);
+  const ticker = document.getElementById("actionTicker");
+  const potPill = document.getElementById("potPill");
+  const boardEl = document.getElementById("boardCards");
+  const streetEl = document.getElementById("streetLbl");
+
+  for (const ev of events) {
+    renderSeats(st, ev);
+    streetEl.textContent = (ev.street || "pre").toUpperCase();
+    potPill.textContent = `Pot: ${ev.pot_bb.toFixed(1)} BB`;
+    if (ev.board && ev.board.length) {
+      boardEl.innerHTML = ev.board.map(c => cardEl(c, "board-card")).join("");
+    }
+    ticker.textContent = `${ev.position} (${ev.name}): ${ev.callout}`;
+    if (ev.aggressive) {
+      potPill.classList.add("pulse");
+      setTimeout(() => potPill.classList.remove("pulse"), 360);
+    }
+    await sleep(ev.aggressive ? 680 : 460);
+  }
+  ticker.textContent = st.is_over ? "Hand complete" : "Your turn";
+  BUSY = false;
+  renderStatic(st, false);
 }
 
-document.getElementById("sel-opp").addEventListener("change", e => api("/api/config", { opponent: e.target.value }));
-document.getElementById("sel-players").addEventListener("change", e => api("/api/config", { player_count: Number(e.target.value) }));
-document.getElementById("sel-mode").addEventListener("change", e => {
-  const v = e.target.value;
-  if (v === "none") api("/api/config", { tournament_id: "none", rake_pct: 0.0 });
-  else if (v === "rake5") api("/api/config", { tournament_id: "none", rake_pct: 0.05 });
-  else api("/api/config", { tournament_id: v, rake_pct: 0.0 });
-});
-document.getElementById("sel-pace").addEventListener("change", e => api("/api/config", { pace: Number(e.target.value) }));
-document.getElementById("btn-reset").addEventListener("click", () => api("/api/config", { reset_stats: true }));
+function syncBetLabel() {
+  if (!STATE || !STATE.legal) return;
+  const verb = STATE.legal.can_raise ? "Raise" : "Bet";
+  document.getElementById("btnBet").textContent = `${verb} ${Number(document.getElementById("betSlider").value).toFixed(1)} BB`;
+}
 
-api("/api/state");
+function setBetVal(val) {
+  if (!STATE || !STATE.legal) return;
+  const sl = document.getElementById("betSlider");
+  sl.value = String(val);
+  syncBetLabel();
+}
+
+async function api(path, body=null) {
+  const opts = body ? { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) } : {};
+  const res = await fetch(path, opts);
+  return await res.json();
+}
+
+async function act(code) { if (BUSY) return; await renderAnimated(await api("/api/action", { action: code })); }
+async function actCallOrCheck() {
+  if (!STATE || !STATE.legal || BUSY) return;
+  await act(STATE.legal.can_call ? "c" : "x");
+}
+async function actBet() {
+  if (!STATE || !STATE.legal || BUSY) return;
+  const verb = STATE.legal.can_raise ? "r" : "b";
+  await act(`${verb}${Number(document.getElementById("betSlider").value).toFixed(1)}`);
+}
+async function newHand() { if (BUSY) return; await renderAnimated(await api("/api/new-hand", {})); }
+async function applyConfig() {
+  if (BUSY) return;
+  const st = await api("/api/config", {
+    opponent: document.getElementById("oppSel").value,
+    player_count: Number(document.getElementById("playersSel").value),
+    starting_stack_bb: Number(document.getElementById("stackInp").value),
+    tournament_id: document.getElementById("tournSel").value,
+    rake_pct: Number(document.getElementById("rakeSel").value),
+    pace: Number(document.getElementById("paceSel").value),
+  });
+  await renderAnimated(st);
+}
+
+for (const id of ["oppSel", "playersSel", "stackInp", "tournSel", "rakeSel", "paceSel"]) {
+  document.getElementById(id).addEventListener("change", applyConfig);
+}
+
+api("/api/state").then(renderAnimated);
 </script>
 </body>
 </html>

@@ -43,6 +43,40 @@ def test_game_session_flow_2p_and_3p() -> None:
     assert st6["tournament"]["id"] == "turbo_4k_5m"
     assert st6["tournament"]["pace"] == pytest.approx(2.0)
     assert isinstance(st6["recent_actions"], list)
+    assert len(st6["table_slots"]) == 6
+    assert all(slot["occupied"] for slot in st6["table_slots"])
+
+
+def test_fixed_seats_moving_dealer_empty_slots_and_persistent_cash() -> None:
+    """Seats stay fixed in 6-seat hexagon, D rotates, <6p shows empty seats, cash persists."""
+    from llm_holdem_34j.web import INDEX_HTML
+
+    assert "1/3 Pot" not in INDEX_HTML
+    assert "felt-stadium" in INDEX_HTML
+
+    sess = GameSession(
+        opponent_spec="calling_station", player_count=3, starting_stack_bb=50.0, seed=7
+    )
+    st1 = sess.state_dict()
+    assert len(st1["table_slots"]) == 6
+    assert sum(1 for s in st1["table_slots"] if s["occupied"]) == 3
+    assert sum(1 for s in st1["table_slots"] if not s["occupied"]) == 3
+    # Hero is always fixed at bottom center (slot 0)
+    hero1 = next(p for p in st1["players"] if p["is_hero"])
+    assert hero1["table_slot"] == 0
+    d1 = st1["dealer_slot"]
+
+    # Fold or check to finish hand 1
+    while not st1["is_over"]:
+        st1 = sess.submit_action("f" if st1["legal"]["can_fold"] else "x")
+    payoff1 = next(p for p in st1["players"] if p["is_hero"])["payoff_bb"]
+
+    # Deal hand 2: hero stays at slot 0, dealer_slot rotates, and hero cash preserves payoff
+    st2 = sess.new_hand()
+    hero2 = next(p for p in st2["players"] if p["is_hero"])
+    assert hero2["table_slot"] == 0
+    assert st2["dealer_slot"] != d1
+    assert sess._cash_stacks_bb[0] == pytest.approx(50.0 + payoff1, abs=0.2)
 
 
 def test_web_http_endpoints() -> None:
