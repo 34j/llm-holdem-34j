@@ -52,7 +52,27 @@ def _colab_exec(code: str, *, timeout: float = 0.0) -> subprocess.CompletedProce
     )
 
 
+def _check_existing_gpu(log_path: Path) -> str | None:
+    chk = _colab_exec(
+        "import subprocess; print(subprocess.check_output("
+        "['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader']"
+        ").decode().strip())",
+        timeout=30.0,
+    )
+    if chk.returncode != 0:
+        return None
+    gpu_info = chk.stdout.strip()
+    upper = gpu_info.upper()
+    if any(tok in upper for tok in ("L4", "A100", "G4")) and "T4" not in upper:
+        _log(f"Reusing active Colab GPU session '{SESSION}': {gpu_info}", log_path)
+        return gpu_info
+    return None
+
+
 def _acquire_gpu(log_path: Path, max_attempts: int = 120) -> str:
+    existing = _check_existing_gpu(log_path)
+    if existing is not None:
+        return existing
     env = {**os.environ, "COLAB_CLI_ASSIGN_RETRIES": "0"}
     for attempt in range(1, max_attempts + 1):
         gpu = random.choices(TARGET_GPUS, weights=TARGET_WEIGHTS, k=1)[0]
@@ -123,31 +143,35 @@ def main() -> None:
     _log(f"Prepared dataset archive: {archive} ({archive.stat().st_size / 1e6:.1f} MB)", log_path)
 
     gpu_info = _acquire_gpu(log_path)
-    _log(f"Uploading dataset archive to Colab ({gpu_info})...", log_path)
-    up = subprocess.run(  # noqa: S603
-        ["colab", "upload", "-s", SESSION, str(archive), "/content/poker_data.tar.gz"],  # noqa: S607
-        text=True,
-        capture_output=True,
-        check=False,
+    chk_data = _colab_exec(
+        "import os; print('HAS_DATA' if os.path.exists('/content/data/train_sft_mixed.jsonl') "
+        "else 'NO_DATA')",
+        timeout=30.0,
     )
-    if up.returncode != 0:
-        _log(f"Upload error: {up.stdout} {up.stderr}", log_path)
-        raise SystemExit(1)
+    if "HAS_DATA" not in chk_data.stdout:
+        _log(f"Uploading dataset archive to Colab ({gpu_info})...", log_path)
+        up = subprocess.run(  # noqa: S603
+            ["colab", "upload", "-s", SESSION, str(archive), "/content/poker_data.tar.gz"],  # noqa: S607
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if up.returncode != 0:
+            _log(f"Upload error: {up.stdout} {up.stderr}", log_path)
+            raise SystemExit(1)
 
-    _log("Setting up repo and dependencies on Colab...", log_path)
+    _log("Updating repo on Colab...", log_path)
     setup_code = f"""
 import os, subprocess, tarfile
-os.makedirs("/content/data", exist_ok=True)
-with tarfile.open("/content/poker_data.tar.gz", "r:gz") as tf:
-    tf.extractall("/content/data")
+if not os.path.exists("/content/data/train_sft_mixed.jsonl"):
+    os.makedirs("/content/data", exist_ok=True)
+    with tarfile.open("/content/poker_data.tar.gz", "r:gz") as tf:
+        tf.extractall("/content/data")
 if not os.path.exists("/content/llm-holdem-34j"):
     subprocess.run(["git", "clone", "{REPO_URL}", "/content/llm-holdem-34j"], check=True)
+    subprocess.run(["pip", "install", "-q", "-e", "/content/llm-holdem-34j[train]"], check=True)
 else:
     subprocess.run(["git", "-C", "/content/llm-holdem-34j", "pull", "--ff-only"], check=True)
-subprocess.run(
-    ["pip", "install", "-q", "-e", "/content/llm-holdem-34j[train]"],
-    check=True,
-)
 print("COLAB_SETUP_OK")
 """
     setup_res = _colab_exec(setup_code, timeout=300.0)
@@ -164,6 +188,7 @@ import os, subprocess
 env = dict(os.environ)
 env["WORK_DIR"] = "/content/work"
 env["DATA_DIR"] = "/content/data"
+env["SFT_EPOCHS"] = "1.0"
 env["MAX_WALL_TIME_SEC"] = "{CHUNK_WALL_SEC}"
 res = subprocess.run(
     ["python3", "/content/llm-holdem-34j/scripts/run_smollm2_360m_experiment.py"],

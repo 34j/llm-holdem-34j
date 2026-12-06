@@ -71,6 +71,7 @@ def main() -> None:
     data_dir = Path(os.environ.get("DATA_DIR", "klm16_experiment/data")).resolve()
     raw_wall = os.environ.get("MAX_WALL_TIME_SEC", "")
     max_wall_time_sec: float | None = float(raw_wall) if raw_wall.strip() else None
+    sft_epochs = float(os.environ.get("SFT_EPOCHS", "1.0"))
     runs_dir = work_dir / "runs"
     work_dir.mkdir(parents=True, exist_ok=True)
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -92,7 +93,8 @@ def main() -> None:
     sft_done = sft_dir / ".DONE"
     if not sft_done.exists():
         _log(
-            "Stage 1: Full BF16 SFT of SmolLM2-360M-Instruct (165k x 2 epochs = 330k)...", log_path
+            f"Stage 1: Full BF16 SFT of SmolLM2-360M-Instruct (165k x {sft_epochs} epochs)...",
+            log_path,
         )
         train_sft(
             train_path=sft_path,
@@ -100,7 +102,7 @@ def main() -> None:
             config=SFTTrainConfig(
                 model_id=MODEL_ID,
                 output_dir=str(sft_dir),
-                epochs=2.0,
+                epochs=sft_epochs,
                 batch_size=32,
                 grad_accum=2,
                 learning_rate=2e-4,
@@ -119,7 +121,7 @@ def main() -> None:
         finished = True
         if max_wall_time_sec is not None and state_files:
             st = json.loads(state_files[-1].read_text(encoding="utf-8"))
-            if float(st.get("epoch", 0.0)) < 1.98:
+            if float(st.get("epoch", 0.0)) < sft_epochs - 0.02:
                 finished = False
                 _log(
                     f"Stage 1 chunk paused cleanly at epoch={st.get('epoch', 0.0):.3f} "
